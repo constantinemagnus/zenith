@@ -284,8 +284,8 @@ fn canonical_id_list(list: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Zero the attributes, sizes and times in one item of an ID list, and the bytes the shell
-/// leaves uninitialized. [MS-SHLLINK] does not specify items; the layouts are those of
+/// Zero the attributes, sizes and times in one item of an ID list, and two fields of unknown
+/// meaning that change from one build to the next. [MS-SHLLINK] does not specify items; the layouts are those of
 /// libfwsi's "Windows Shell Item format".
 fn clear_volatile(item: &mut [u8]) {
     let len = item.len();
@@ -316,8 +316,15 @@ fn clear_volatile(item: &mut [u8]) {
         let block_len = usize::from(u16::from_le_bytes([l0, l1]));
         let Some(block) = item.get_mut(at..at + block_len) else { return };
         let times = match (u32::from_le_bytes([s0, s1, s2, s3]), block_len) {
-            // Creation and access time; the name is repeated after them.
-            (0xbeef_0004, 18..) => 8..16,
+            // Creation and access time, then the offset of the long name. Since version 8,
+            // the four bytes before that name differ between builds on real Windows.
+            (0xbeef_0004, 18..) => {
+                let name = usize::from(u16::from_le_bytes([block[16], block[17]]));
+                if block[2] >= 8 && name >= 0x2a && name <= block_len {
+                    block[name - 4..name].fill(0);
+                }
+                8..16
+            }
             // Two or three `FILETIME`s. A longer 0026 is a property store instead.
             (0xbeef_0025, 30..=32) => 12..28,
             (0xbeef_0026, 38..=40) => 12..36,
@@ -1220,11 +1227,15 @@ mod tests {
         }
         let ext = item.len() as u16;
         let unicode: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-        item.extend((20 + unicode.len() as u16).to_le_bytes());
-        item.extend(3u16.to_le_bytes());
+        item.extend((0x30 + unicode.len() as u16).to_le_bytes());
+        item.extend(9u16.to_le_bytes());
         item.extend(0xbeef_0004u32.to_le_bytes());
         item.extend(time.to_le_bytes()); // created, accessed
-        item.extend(0x14u16.to_le_bytes());
+        item.extend(0x2eu16.to_le_bytes()); // offset of the name
+        item.extend([0; 2]);
+        item.extend([6; 8]); // file reference
+        item.extend([0; 8 + 2 + 4]);
+        item.extend((time as u32).to_le_bytes()); // unknown, not constant
         item.extend(unicode);
         item.extend(ext.to_le_bytes());
         let len = item.len() as u16;
@@ -2021,6 +2032,51 @@ mod tests {
             let mut bad = link.clone();
             bad[at] = 0xff;
             canonical_shortcut(&bad);
+        }
+    }
+
+    /// Item ID list of a shortcut that Windows Server 2025 built in CI.
+    const REAL_ID_LIST: &str = "\
+        3a001f49471a0359723fa74489c55595fe6b30ee260001002600efbe100000009be30aee728bdd018b32a6c70292dd018b32\
+        a6c70292dd011400820074001c004346534616003100000000008e5dba13120041707044617461000000741a595e96dfd348\
+        8d671733bcee28bac5cdfadf9f6756418947c5c76bc0b67f400009000400efbe8e5dad138e5dc1132e000000f19d00000000\
+        0b000000000000000000000000000000bb58ac004100700070004400610074006100000042005000310000000000965d8856\
+        10004c6f63616c003c0009000400efbe8e5dad13965d88562e000000139e000000000b000000000000000000000000000000\
+        2ad982004c006f00630061006c00000014004e00310000000000965d6357100054656d7000003a0009000400efbe8e5dad13\
+        965d63572e0000001b9e000000000b000000000000000000000000000000a3d6b400540065006d0070000000140080003100\
+        00000000965d635710005a454e4954487e320000680009000400efbe965d6357965d63572e000000c1c21500000024000000\
+        000000000000000000000000a3d6b4007a0065006e006900740068002d006f00730069006e0074002d00770069006e002d00\
+        7300680065006c006c002d003200380036003000000018006c00320005000000965d635720005a454e4954487e312e455845\
+        0000500009000400efbe965d6357965d63572e000000cec2150000001b000000000000000000000000000000a3d6b4007a00\
+        65006e006900740068002d0068006f00730074002e0065007800650000001c000000";
+
+    #[test]
+    fn canonical_id_list_of_real_windows() {
+        let list: Vec<u8> = (0..REAL_ID_LIST.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&REAL_ID_LIST[i..i + 2], 16).unwrap())
+            .collect();
+        let canonical = canonical_id_list(&list).unwrap();
+        // The only difference to the second build, in the item of the test's directory.
+        let mut second = list.clone();
+        assert_eq!(second[0x19c..0x19f], [0xa3, 0xd6, 0xb4]);
+        second[0x19c..0x19f].copy_from_slice(&[0x43, 0x42, 0xa3]);
+        assert_eq!(canonical_id_list(&second).unwrap(), canonical);
+        // Names and NTFS file references stay.
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for part in [
+            b"AppData\0".to_vec(),
+            b"ZENITH~2\0".to_vec(),
+            b"ZENITH~1.EXE\0".to_vec(),
+            utf16("AppData\0"),
+            utf16("Local\0"),
+            utf16("Temp\0"),
+            utf16("zenith-osint-win-shell-2860\0"),
+            utf16("zenith-host.exe\0"),
+            vec![0xc1, 0xc2, 0x15, 0, 0, 0, 0x24, 0],
+            vec![0xce, 0xc2, 0x15, 0, 0, 0, 0x1b, 0],
+        ] {
+            assert!(canonical.windows(part.len()).any(|w| w == part), "{part:x?}");
         }
     }
 
