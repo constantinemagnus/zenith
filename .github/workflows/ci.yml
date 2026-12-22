@@ -145,7 +145,13 @@ jobs:
           actual="$("${sum[@]}" < "$file" | cut -d' ' -f1)"
           [ "$actual" = "$SHA256" ] || { echo "::error::$file has sha256 $actual"; exit 1; }
           case "$file" in
-            *.zip) unzip -q "$file" ;;
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -q "$file"
+              else
+                powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$file' -DestinationPath . -Force"
+              fi
+              ;;
             *) tar -xzf "$file" ;;
           esac
           dir="${file%.zip}"
