@@ -1,0 +1,220 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.1"
+  WASM_TOOLS_VERSION: "1.263.0"
+  # Never touch an OS keyring (docs/decisions.md, DEC-018). Quoted: a bare `off` is a YAML boolean.
+  ZENITH_KEYRING: "off"
+
+defaults:
+  run:
+    shell: bash # Git Bash on Windows
+
+jobs:
+  # One bundle, packed once on Linux. Every OS below installs and runs these exact bytes.
+  bundle:
+    name: Pack m2a-smoke.zenith (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-wasip3 --no-self-update
+          rustup default "$RUST_VERSION"
+
+      - name: Build zenith
+        run: cargo build --locked -p zenith-cli
+
+      # From inside the crate, so that Cargo sees the same configuration as a developer build.
+      - name: Build examples/m2a-smoke
+        working-directory: examples/m2a-smoke
+        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --target wasm32-wasip3
+
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p dist
+          printf '%s\n' > dist/manifest.toml \
+            'schema = 1' \
+            '' \
+            '[app]' \
+            'id = "dev.zenith.m2a-smoke"' \
+            'name = "M2a smoke"' \
+            'version = "0.1.0"' \
+            '' \
+            '[runtime]' \
+            'world = "desktop"' \
+            '' \
+            '[integration]' \
+            'command = "m2a-smoke"' \
+            '' \
+            '[capabilities]' \
+            'profile = "scoped"'
+          target/debug/zenith pack \
+            --manifest dist/manifest.toml \
+            --wasm examples/m2a-smoke/target/wasm32-wasip3/release/m2a_smoke.wasm \
+            -o dist/m2a-smoke.zenith
+          target/debug/zenith inspect dist/m2a-smoke.zenith
+          sha256="$(sha256sum < dist/m2a-smoke.zenith | cut -d' ' -f1)"
+          echo "m2a-smoke.zenith sha256: $sha256"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "\`m2a-smoke.zenith\` sha256: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m2a-smoke-zenith
+          path: dist/m2a-smoke.zenith
+          if-no-files-found: error
+
+  test:
+    name: ${{ matrix.os }}
+    needs: bundle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pinned LTS (glibc 2.39): avoid deprecated ubuntu-22.04 and bleeding-edge ubuntu-latest (26.04).
+          - os: ubuntu-24.04
+            wasm_tools: x86_64-linux.tar.gz
+            wasm_tools_sha256: 21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431
+          - os: macos-latest # arm64
+            wasm_tools: aarch64-macos.tar.gz
+            wasm_tools_sha256: b568f04746a699c4068b8d751779b60b501cf2cab6d259a3bc973eb5eeb1f62b
+          - os: windows-latest # x86_64
+            wasm_tools: x86_64-windows.zip
+            wasm_tools_sha256: 0803df158b4dbea6b029d11f4206c414f432f0447af91542817061e4f0bd912e
+    steps:
+      # Windows runners convert to CRLF by default, which breaks the shell scripts.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # x11, wayland and xkbcommon are opened at run time and no build script asks pkg-config for
+      # them, so there are no -dev packages. The build needs a C toolchain (zstd-sys, wasmtime).
+      # The rest is for tests: dbus and gnome-keyring for the Secret Service tests, which run on a
+      # private bus and skip themselves without them, and a font for m2a-smoke.
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential dbus gnome-keyring fonts-dejavu-core
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc -vV
+
+      # check-invariants.sh only warns without it.
+      - name: Install wasm-tools
+        env:
+          ASSET: ${{ matrix.wasm_tools }}
+          SHA256: ${{ matrix.wasm_tools_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          file="wasm-tools-$WASM_TOOLS_VERSION-$ASSET"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/$file"
+          if command -v sha256sum > /dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          actual="$("${sum[@]}" < "$file" | cut -d' ' -f1)"
+          [ "$actual" = "$SHA256" ] || { echo "::error::$file has sha256 $actual"; exit 1; }
+          case "$file" in
+            *.zip) unzip -q "$file" ;;
+            *) tar -xzf "$file" ;;
+          esac
+          dir="${file%.zip}"
+          echo "$RUNNER_TEMP/${dir%.tar.gz}" >> "$GITHUB_PATH"
+
+      - name: Check invariants
+        run: ./scripts/check-invariants.sh
+
+      # Without --ignored: those tests need a real GPU.
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The steps from here on also run after a test failure, to report as much as possible about
+      # each OS. The job still fails.
+      - name: Release build, one package at a time
+        id: build
+        if: ${{ !cancelled() }}
+        run: ./scripts/build-release.sh --locked
+
+      # Again, now that there is a release zenith-host for it to scan.
+      - name: Check invariants on the release build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./scripts/check-invariants.sh
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: m2a-smoke-zenith
+          path: dist
+
+      - name: Install and run the Linux-packed bundle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          BUNDLE_SHA256: ${{ needs.bundle.outputs.sha256 }}
+        run: |
+          if command -v sha256sum > /dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          actual="$("${sum[@]}" < dist/m2a-smoke.zenith | cut -d' ' -f1)"
+          echo "m2a-smoke.zenith sha256: $actual"
+          [ "$actual" = "$BUNDLE_SHA256" ] || { echo "::error::expected $BUNDLE_SHA256"; exit 1; }
+
+          # Everything Zenith writes goes below $root (crates/zenith-pkg/src/paths.rs).
+          root="$RUNNER_TEMP/zenith-proof"
+          mkdir -p "$root/home"
+          if [ "$RUNNER_OS" = Windows ]; then
+            root="$(cygpath -m "$root")" # Zenith ignores paths without a drive letter
+            mkdir -p "$root/local" "$root/roaming"
+            export LOCALAPPDATA="$root/local" APPDATA="$root/roaming"
+          fi
+          export HOME="$root/home"
+          unset XDG_DATA_HOME XDG_CACHE_HOME XDG_BIN_HOME ZENITH_APPLICATIONS_DIR ZENITH_START_MENU_DIR
+
+          # zenith finds zenith-host and zenith-compile next to itself.
+          target/release/zenith install --yes --unsigned dist/m2a-smoke.zenith
+          target/release/zenith list
+
+          # state.toml records the compiled module. The cache is new, so there is exactly one.
+          cwasm="$(find "$root" -name '*.cwasm')"
+          state="$(find "$root" -name state.toml)"
+          [ -f "$cwasm" ] && [ -f "$state" ] || { echo "::error::expected one .cwasm and one state.toml"; exit 1; }
+          grep -F "$(basename "$cwasm")" "$state"
+
+          target/release/zenith-host --check-only "$cwasm"
+          target/release/zenith-host --headless --mock-clipboard --max-frames 3 "$cwasm" 2>&1 | tee "$root/run.log"
+
+          # The exit status does not cover the app's own checks.
+          if grep -F '[m2a-smoke] FAIL' "$root/run.log"; then
+            echo "::error::m2a-smoke reported a failed check"
+            exit 1
+          fi
+          grep -F '[m2a-smoke] PASS draw' "$root/run.log"
+          grep -F ' frames=3 ' "$root/run.log"

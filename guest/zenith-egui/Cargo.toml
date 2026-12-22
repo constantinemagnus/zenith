@@ -1,0 +1,21 @@
+[package]
+name = "zenith-egui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "egui 0.38 + egui-wgpu glue for zenith guests: system fonts, shell input, IME and the swapchain render pass"
+
+# Same pinned set as examples/hud-demo (no new crates).
+[dependencies]
+zenith-sdk = { path = "../zenith-sdk" }
+# `web`: egui-wgpu turns on wgpu/web, which adds a browser-only trait method zenith-wgpu must implement.
+zenith-wgpu = { path = "../zenith-wgpu", features = ["web"] }
+egui = { version = "0.38.1", default-features = false }
+egui-wgpu = { version = "0.38.1", default-features = false, features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["custom", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
+
+# egui-wgpu 0.38.1 calls `wgpu::web_sys::window()` on every wasm32 target, but only
+# wgpu's `webgpu` (browser) backend enables web-sys/Window. Unify the feature here;
+# web-sys is already in the graph via egui-wgpu's wgpu/web (no new crates).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", default-features = false, features = ["Window"] }

@@ -1,0 +1,17 @@
+[package]
+name = "zenith-compile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zenith-keystore = { path = "../zenith-keystore" }
+zenith-pkg = { path = "../zenith-pkg" }
+wasmtime = { version = "=51.0.2", default-features = false, features = [
+    "std",
+    "anyhow",
+    "cranelift",
+    "component-model",
+    "component-model-async",
+    "async",
+] }

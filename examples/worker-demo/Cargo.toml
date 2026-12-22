@@ -1,0 +1,22 @@
+[package]
+name = "worker-demo"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+# egui / egui-wgpu (and their wasm32 feature workarounds) come through zenith-egui.
+[dependencies]
+zenith-sdk = { path = "../../guest/zenith-sdk" }
+zenith-egui = { path = "../../guest/zenith-egui" }
+zenith-wgpu = { path = "../../guest/zenith-wgpu" }
+wgpu = { version = "30.0.2", default-features = false, features = ["custom", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true

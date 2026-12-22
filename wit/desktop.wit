@@ -1,0 +1,244 @@
+package zenith:desktop@0.1.0;
+
+/// Split out so `blob-writer.append` and `write-at` can be bound manually with
+/// `WasmList<u8>` (zero temporary host `Vec<u8>` allocation) without colliding with `bindgen!`.
+interface blob-io {
+    resource blob {
+        size: func() -> u64;
+        read-range: func(offset: u64, len: u32) -> list<u8>;
+        from-bytes: static func(data: list<u8>) -> blob;
+    }
+
+    resource blob-writer {
+        constructor(reserve-bytes: u64);
+        append: func(chunk: list<u8>) -> result<_, string>;
+        write-at: func(offset: u64, chunk: list<u8>) -> result<_, string>;
+        finish: func() -> blob;
+    }
+}
+
+/// Hybrid host filesystem: standard WASI 0.3.2 descriptors for I/O, plus opaque
+/// `host-path` for Windows drives, UNC paths, symlinks, and non-UTF-8 Linux names.
+interface host-fs {
+    use blob-io.{blob};
+    use wasi:filesystem/types@0.3.0.{descriptor, open-flags, descriptor-flags};
+
+    resource host-path {
+        from-utf8: static func(path: string) -> host-path;
+        display-lossy: func() -> string;
+        join: func(segment: string) -> host-path;
+        parent: func() -> option<host-path>;
+    }
+
+    /// Available under "host" profile (excluding protected Zenith dirs);
+    /// returns Err under default "scoped" and "strict" profiles.
+    open-host-path: func(
+        path: borrow<host-path>,
+        open-flags: open-flags,
+        %flags: descriptor-flags,
+    ) -> result<descriptor, string>;
+
+    /// Non-blocking atomic temp-file + rename in target's parent directory.
+    /// Returns request-id immediately; completes via `shell/input-event::write-done`.
+    write-atomic: func(
+        path: borrow<host-path>,
+        data: borrow<blob>,
+    ) -> u64;
+
+    read-descriptor-to-blob: func(file: borrow<descriptor>) -> u64;
+    list-dir: func(dir: borrow<descriptor>) -> u64;
+    open-child: func(dir: borrow<descriptor>, name: string) -> result<descriptor, string>;
+}
+
+/// Pinned WebGPU bridge sharing `Arc<wgpu_core::global::Global>` and `ResourceTable`
+/// with vendored `wasi-webgpu-wasmtime` (`wgpu-core 30.0`).
+interface gpu-bridge {
+    use blob-io.{blob};
+    use wasi:webgpu/webgpu@0.3.0-rc.2.{
+        gpu-device, gpu-queue, gpu-buffer, gpu-texture, gpu-texture-format
+    };
+
+    record surface-config {
+        generation: u64,
+        format: gpu-texture-format,
+        width: u32,
+        height: u32,
+        scale-factor: f64,
+    }
+
+    /// Owned handles to the host's surface-compatible device and queue.
+    host-device: func() -> gpu-device;
+    host-queue: func() -> gpu-queue;
+
+    write-buffer-from-blob: func(
+        queue: borrow<gpu-queue>,
+        buffer: borrow<gpu-buffer>,
+        buffer-offset: u64,
+        data: borrow<blob>,
+        blob-offset: u64,
+        size: u64,
+    ) -> result<_, string>;
+
+    write-texture-from-blob: func(
+        queue: borrow<gpu-queue>,
+        texture: borrow<gpu-texture>,
+        width: u32,
+        height: u32,
+        bytes-per-row: u32,
+        data: borrow<blob>,
+    ) -> result<_, string>;
+
+    /// Option-A GPU readback (e.g. histograms, clipboard crops).
+    /// Returns request-id; completes via `shell/input-event::buffer-read-done`.
+    read-buffer-to-blob: func(
+        buffer: borrow<gpu-buffer>,
+        offset: u64,
+        size: u64,
+    ) -> u64;
+}
+
+/// Host-owned windowing, coalesced input, IME, and Option-A completion events.
+interface shell {
+    use blob-io.{blob};
+    use wasi:filesystem/types@0.3.0.{descriptor};
+    use gpu-bridge.{surface-config};
+
+    flags modifiers { shift, ctrl, alt, super }
+
+    record key-event {
+        physical-code: u32,
+        logical-text: option<string>,
+        pressed: bool,
+        repeat: bool,
+        mods: modifiers,
+    }
+
+    variant ime-event {
+        enabled,
+        preedit(tuple<string, option<tuple<u32, u32>>>),
+        commit(string),
+        disabled,
+    }
+
+    record opened-file {
+        display-name: string,
+        file: descriptor,
+        parent-dir: option<descriptor>,
+    }
+
+    variant input-event {
+        resized(surface-config),
+        focused(bool),
+        close-requested,
+        pointer-moved(tuple<f64, f64>),
+        pointer-button(tuple<u8, bool, modifiers>),
+        scroll(tuple<f64, f64, bool>),
+        key(key-event),
+        ime(ime-event),
+        file-opened(opened-file),
+        // Option-A async completion events (matched by request-id)
+        file-picked(tuple<u64, option<opened-file>>),
+        write-done(tuple<u64, result<_, string>>),
+        clipboard-read-done(tuple<u64, result<option<blob>, string>>),
+        clipboard-write-done(tuple<u64, result<_, string>>),
+        buffer-read-done(tuple<u64, result<blob, string>>),
+        worker-done(tuple<u64, result<blob, string>>),
+        read-done(tuple<u64, result<blob, string>>),
+        dir-listed(tuple<u64, result<list<string>, string>>),
+    }
+
+    record sample {
+        timestamp-ns: u64,
+        event: input-event,
+    }
+
+    resource window {
+        id: func() -> u64;
+        set-title: func(title: string);
+        set-ime-allowed: func(allowed: bool);
+        request-redraw: func();
+        surface-config: func() -> surface-config;
+    }
+}
+
+/// Desktop OS services: non-blocking request-ID clipboard/picker + sync system font query.
+interface system {
+    use blob-io.{blob};
+
+    record file-filter { name: string, extensions: list<string> }
+
+    /// All async OS services return a request-id immediately and deliver completions in `update()`.
+    clipboard-read: func(mime: string) -> u64;
+    clipboard-write: func(mime: string, data: borrow<blob>) -> u64;
+
+    pick-open-file: func(
+        title: string,
+        filters: list<file-filter>,
+    ) -> u64;
+
+    load-system-font: func(family: string, weight: u16, italic: bool) -> option<blob>;
+    memory-budget-bytes: func() -> u64;
+}
+
+/// Isolated worker pool sharing one AOT `.cwasm` and one `Engine` with selective epoch preemption.
+interface worker {
+    use blob-io.{blob};
+
+    resource cancel-token {
+        constructor();
+        cancel: func();
+        is-cancelled: func() -> bool;
+    }
+
+    /// Returns request-id immediately; completes via `shell/input-event::worker-done`.
+    spawn: func(
+        task-name: string,
+        payload: blob,
+        cancel: borrow<cancel-token>,
+    ) -> u64;
+}
+
+/// Strictly synchronous UI exports eliminate `RedrawRequested` async re-entrancy.
+interface app {
+    use shell.{window, sample};
+    use wasi:webgpu/webgpu@0.3.0-rc.2.{gpu-texture-view};
+
+    enum action { wait, redraw, quit }
+
+    init: func(win: borrow<window>);
+    update: func(win: borrow<window>, events: list<sample>) -> action;
+    draw: func(win: borrow<window>, generation: u64, target: borrow<gpu-texture-view>);
+    shutdown: func();
+}
+
+/// Strictly synchronous worker entry running on dedicated host OS worker threads.
+interface worker-entry {
+    use blob-io.{blob};
+    use worker.{cancel-token};
+
+    run-task: func(
+        task-name: string,
+        payload: blob,
+        cancel: borrow<cancel-token>,
+    ) -> result<blob, string>;
+}
+
+world desktop {
+    include wasi:cli/imports@0.3.0;
+    include wasi:clocks/imports@0.3.0;
+    include wasi:filesystem/imports@0.3.0;
+    include wasi:random/imports@0.3.0;
+    import wasi:webgpu/webgpu@0.3.0-rc.2;
+    import blob-io;
+    import host-fs;
+    import gpu-bridge;
+    import shell;
+    import system;
+    export app;
+}
+
+world desktop-with-workers {
+    include desktop;
+    import worker;
+    export worker-entry;
+}

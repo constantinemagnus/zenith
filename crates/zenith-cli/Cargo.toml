@@ -1,0 +1,13 @@
+[package]
+name = "zenith-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zenith"
+path = "src/main.rs"
+
+[dependencies]
+zenith-keystore = { path = "../zenith-keystore" }
+zenith-pkg = { path = "../zenith-pkg" }

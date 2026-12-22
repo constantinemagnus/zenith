@@ -1,0 +1,15 @@
+[package]
+name = "zenith-wgpu"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "wgpu 30 `custom` backend over wasi:webgpu@0.3.0-rc.2 for zenith guests"
+
+[dependencies]
+zenith-sdk = { path = "../zenith-sdk" }
+wgpu = { version = "30.0.2", default-features = false, features = ["custom", "wgsl", "fragile-send-sync-non-atomic-wasm"] }
+
+[features]
+# Must be enabled whenever `wgpu/web` is on in the build (egui-wgpu enables it
+# unconditionally): it adds a browser-only method to wgpu's QueueInterface.
+web = ["wgpu/web"]

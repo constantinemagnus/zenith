@@ -1,0 +1,8 @@
+[package]
+name = "zenith-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+wit-bindgen = "0.64.1"

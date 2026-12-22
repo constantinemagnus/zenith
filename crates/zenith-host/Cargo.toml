@@ -1,0 +1,47 @@
+[package]
+name = "zenith-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zenith-keystore = { path = "../zenith-keystore" }
+zenith-webgpu = { path = "../zenith-webgpu" }
+wasmtime = { version = "=51.0.2", default-features = false, features = [
+    "std",
+    "anyhow",
+    "runtime",
+    "component-model",
+    "component-model-async",
+    "async",
+    "pooling-allocator",
+] }
+wasmtime-wasi = { version = "=51.0.2", features = ["p3"] }
+wgpu-types = "30.0"
+winit = "0.30.13"
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+fontdb = "0.24"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+png = "0.18"
+libc = "0.2"
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+sha2 = "0.10"
+hmac = "0.12"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+wgpu-core = { version = "30.0", features = ["wgsl", "vulkan", "noop"] }
+wl-clipboard-rs = "0.9"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+wgpu-core = { version = "30.0", features = ["wgsl", "metal", "noop"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu-core = { version = "30.0", features = ["wgsl", "dx12", "noop"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

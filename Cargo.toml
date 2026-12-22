@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zenith-keystore",
+    "crates/zenith-pkg",
+    "crates/zenith-compile",
+    "crates/zenith-webgpu",
+    "crates/zenith-host",
+    "crates/zenith-cli",
+]
+exclude = [
+    "guest/zenith-sdk",
+    "guest/zenith-wgpu",
+    "guest/zenith-egui",
+    "examples/m2a-smoke",
+    "examples/hud-demo",
+    "examples/worker-demo",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,31 @@
+[package]
+name = "zenith-pkg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zenith-keystore = { path = "../zenith-keystore" }
+tar = { version = "0.4", default-features = false }
+zstd = "0.14"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+minisign = "0.11"
+blake3 = "1"
+sha2 = "0.10"
+hmac = "0.12"
+libc = "0.2"
+wasmparser = { version = "0.263.0", default-features = false, features = ["std", "simd", "component-model"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+] }

@@ -1,0 +1,16 @@
+[package]
+name = "m2a-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zenith-sdk = { path = "../../guest/zenith-sdk" }
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
