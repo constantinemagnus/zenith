@@ -338,7 +338,8 @@ refused. With non-ASCII paths the script runs `chcp 65001`, which stays in effec
   needs the `windows` subsystem in `zenith-host`.
 - The bytes of a `.lnk` are not reproducible, because it embeds file and folder times. Zenith therefore
   builds each shortcut once per command. When crash recovery compares two, it ignores only the times, size
-  and attributes of files and folders. Any other difference counts as a user edit, including one in the
+  and attributes of files and folders, and two bytes after a drive's name that the shell does not
+  initialize. Any other difference counts as a user edit, including one in the
   target's item ID list or in the link tracker data (`TrackerDataBlock`), or data after the end.
 
 ### Compiler: `native_unwind_info(true)`

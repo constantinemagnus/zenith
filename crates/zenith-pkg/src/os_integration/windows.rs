@@ -264,11 +264,10 @@ struct ShortcutRequest {
 
 type ShortcutFn = fn(&ShortcutRequest) -> Result<Vec<u8>>;
 
-/// An item ID list ([MS-SHLLINK] 2.2.2) with the attributes, sizes and times of its file
-/// entries zeroed. Everything that identifies the target stays, and items of a kind not
-/// known here are kept as they are. `None` unless `list` is exactly one valid list.
+/// An item ID list ([MS-SHLLINK] 2.2.2) without what [`clear_volatile`] clears. Everything
+/// that identifies the target stays, and items of a kind not known here are kept as they
+/// are. `None` unless `list` is exactly one valid list.
 fn canonical_id_list(list: &[u8]) -> Option<Vec<u8>> {
-    const FILE_ENTRY_EXTENSION: u32 = 0xbeef_0004;
     let mut out = list.to_vec();
     let mut at = 0;
     loop {
@@ -280,23 +279,53 @@ fn canonical_id_list(list: &[u8]) -> Option<Vec<u8>> {
         if len < 3 {
             return None;
         }
-        let item = out.get_mut(at..at + len)?;
+        clear_volatile(out.get_mut(at..at + len)?);
         at += len;
-        // A file or directory: size at 4, modification time at 8, attributes at 12, then
-        // the name. The last two bytes locate an extension that repeats the name and
-        // has creation and access times at 8.
-        if item[2] & 0x70 != 0x30 || len < 14 {
-            continue;
-        }
-        item[4..14].fill(0);
-        let ext = usize::from(u16::from_le_bytes([item[len - 2], item[len - 1]]));
-        if ext >= 14
-            && let Some(ext) = item.get_mut(ext..len - 2)
-            && ext.len() >= 16
-            && ext[4..8] == FILE_ENTRY_EXTENSION.to_le_bytes()
+    }
+}
+
+/// Zero the attributes, sizes and times in one item of an ID list, and the bytes the shell
+/// leaves uninitialized. [MS-SHLLINK] does not specify items; the layouts are those of
+/// libfwsi's "Windows Shell Item format".
+fn clear_volatile(item: &mut [u8]) {
+    let len = item.len();
+    // A file or directory: size at 4, modification time at 8, attributes at 12, then the name.
+    const FILE_FIELDS: std::ops::Range<usize> = 4..14;
+    // An item of the user's profile folder wraps such an item, with its length at 10.
+    const WRAPPED_AT: usize = 10;
+    match item[2] {
+        0x30..=0x3f | 0xb0..=0xbf if len >= FILE_FIELDS.end => item[FILE_FIELDS].fill(0),
+        0x74 if len >= WRAPPED_AT + FILE_FIELDS.end
+            && item[6..10] == *b"CFSF"
+            && item[WRAPPED_AT + 2] & 0x70 == 0x30 =>
         {
-            ext[8..16].fill(0);
+            item[WRAPPED_AT..][FILE_FIELDS].fill(0);
         }
+        // A drive: 20 bytes for its name at 3, then two bytes of leftover memory.
+        kind @ 0x20..=0x2f if kind & 1 != 0 && len >= 25 => item[23..25].fill(0),
+        _ => {}
+    }
+
+    // Extension blocks up to the end of the item, whose last two bytes locate the first one.
+    // Each starts with its length, a version and a signature.
+    let mut at = usize::from(u16::from_le_bytes([item[len - 2], item[len - 1]]));
+    if at < 4 {
+        return;
+    }
+    while let Some(&[l0, l1, _, _, s0, s1, s2, s3]) = item.get(at..at + 8) {
+        let block_len = usize::from(u16::from_le_bytes([l0, l1]));
+        let Some(block) = item.get_mut(at..at + block_len) else { return };
+        let times = match (u32::from_le_bytes([s0, s1, s2, s3]), block_len) {
+            // Creation and access time; the name is repeated after them.
+            (0xbeef_0004, 18..) => 8..16,
+            // Two or three `FILETIME`s. A longer 0026 is a property store instead.
+            (0xbeef_0025, 30..=32) => 12..28,
+            (0xbeef_0026, 38..=40) => 12..36,
+            (0xbeef_0000..=0xbeef_ffff, 8..) => 0..0,
+            _ => return,
+        };
+        block[times].fill(0);
+        at += block_len;
     }
 }
 
@@ -321,8 +350,8 @@ fn has_local_target(info: &[u8]) -> bool {
 }
 
 /// A shell link ([MS-SHLLINK]) with the parts zeroed that differ between two builds of
-/// the same shortcut: attributes, times and size of the target, also where item ID lists
-/// repeat them. Everything else counts, including the link tracker's object IDs, by which
+/// the same shortcut: attributes, times and size of the target, and what [`clear_volatile`]
+/// clears in item ID lists. Everything else counts, including the link tracker's object IDs, by which
 /// the shell finds a target that was moved. `None` if `bytes` is not a well-formed link to
 /// a local file, or has anything after its end.
 fn canonical_shortcut(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1203,11 +1232,61 @@ mod tests {
         item
     }
 
-    /// "This PC", drive, file.
+    /// Extension block of `fields` 64-bit times, for an item in which it starts at `at`.
+    fn fake_times_block(signature: u32, fields: u16, at: u16, time: u64) -> Vec<u8> {
+        let mut block = (14 + 8 * fields).to_le_bytes().to_vec();
+        block.extend(1u16.to_le_bytes());
+        block.extend(signature.to_le_bytes());
+        block.extend(0x11u32.to_le_bytes());
+        for _ in 0..fields {
+            block.extend(time.to_le_bytes());
+        }
+        block.extend(at.to_le_bytes());
+        block
+    }
+
+    /// Root folder with the times Windows adds to it.
+    fn fake_root_item(time: u64) -> Vec<u8> {
+        let mut item = vec![20 + 38, 0, 0x1f, 0x44];
+        item.extend([7; 16]);
+        item.extend(fake_times_block(0xbeef_0026, 3, 20, time));
+        item
+    }
+
+    /// Drive C:, with leftover memory at the end.
+    fn fake_drive_item(time: u64) -> Vec<u8> {
+        let mut item = vec![25, 0, 0x2f, b'C', b':', b'\\'];
+        item.resize(23, 0);
+        item.extend((time as u16).to_le_bytes());
+        item
+    }
+
+    /// Item of the user's profile folder: a file item inside another item, whose extension
+    /// block follows two class IDs.
+    fn fake_profile_item(name: &str, time: u64) -> Vec<u8> {
+        let file = fake_file_item(name, time);
+        let ext = usize::from(u16::from_le_bytes(*file.last_chunk().unwrap()));
+        let (inner, block) = file.split_at(ext);
+        let mut item = vec![0, 0, 0x74, 0];
+        item.extend((inner.len() as u16 + 4).to_le_bytes());
+        item.extend(b"CFSF");
+        item.extend((inner.len() as u16 - 2).to_le_bytes());
+        item.extend(&inner[2..]);
+        item.extend([8; 32]);
+        let ext = item.len() as u16;
+        item.extend(&block[..block.len() - 2]);
+        item.extend(ext.to_le_bytes());
+        let len = item.len() as u16;
+        item[..2].copy_from_slice(&len.to_le_bytes());
+        item
+    }
+
+    /// Root folder, drive, directory in the user's profile, file. The shell uses either of
+    /// the middle two, not both.
     fn fake_id_list(target: &str, time: u64) -> Vec<u8> {
-        let mut list = vec![20, 0, 0x1f, 0x50];
-        list.extend([7; 16]);
-        list.extend([7, 0, 0x2f, b'C', b':', b'\\', 0]);
+        let mut list = fake_root_item(time);
+        list.extend(fake_drive_item(time));
+        list.extend(fake_profile_item("AppData", time));
         list.extend(fake_file_item(target.trim_start_matches("C:\\"), time));
         list.extend([0, 0]);
         list
@@ -1368,6 +1447,28 @@ mod tests {
         {
             assert!(matches_sha_if_regular(path, sha).unwrap(), "{}", path.display());
         }
+    }
+
+    /// Panics with both files if they differ once canonical: the digests alone do not show
+    /// which field of a real shortcut [`canonical_shortcut`] does not know.
+    fn assert_same_shortcut(a: &[u8], b: &[u8]) {
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let (ca, cb) = (canonical_shortcut(a), canonical_shortcut(b));
+        if ca.is_some() && ca == cb {
+            return;
+        }
+        // Canonical bytes keep their offsets.
+        let differing: Vec<usize> = match (&ca, &cb) {
+            (Some(ca), Some(cb)) => (0..ca.len().min(cb.len())).filter(|&i| ca[i] != cb[i]).collect(),
+            _ => vec![],
+        };
+        panic!(
+            "canonical: {}, {}; differing at {differing:#x?}\n{}\n{}",
+            ca.is_some(),
+            cb.is_some(),
+            hex(a),
+            hex(b)
+        );
     }
 
     #[test]
@@ -1847,7 +1948,7 @@ mod tests {
     #[test]
     fn canonical_shortcut_ignores_only_volatile_parts() {
         let a = canonical_shortcut(&fake_link("C:\\host.exe", "--x", 1)).unwrap();
-        assert_eq!(a, canonical_shortcut(&fake_link("C:\\host.exe", "--x", 2)).unwrap());
+        assert_same_shortcut(&fake_link("C:\\host.exe", "--x", 1), &fake_link("C:\\host.exe", "--x", 2));
         assert_ne!(a, canonical_shortcut(&fake_link("C:\\other.exe", "--x", 1)).unwrap());
         assert_ne!(a, canonical_shortcut(&fake_link("C:\\host.exe", "--y", 1)).unwrap());
         let mut hotkey = fake_link("C:\\host.exe", "--x", 1);
@@ -1921,6 +2022,42 @@ mod tests {
             bad[at] = 0xff;
             canonical_shortcut(&bad);
         }
+    }
+
+    #[test]
+    fn canonical_id_list_clears_only_volatile_fields() {
+        let canonical = |item: &[u8]| canonical_id_list(&[item, &[0, 0]].concat()).unwrap();
+        let block_item = |signature, fields, time| {
+            let mut item = vec![0, 0, 0x2e, 0];
+            item.extend(fake_times_block(signature, fields, 4, time));
+            item[0] = item.len() as u8;
+            item
+        };
+        for make in [
+            fake_root_item,
+            fake_drive_item,
+            |time| fake_file_item("host.exe", time),
+            |time| fake_profile_item("AppData", time),
+        ] {
+            let (a, b) = (make(0x0101_0101_0101_0101), make(0x0202_0202_0202_0202));
+            assert_ne!(a, b);
+            assert_eq!(canonical(&a), canonical(&b));
+            // Nothing but what differs between the two is cleared.
+            for at in (2..a.len()).filter(|&at| a[at] == b[at]) {
+                assert_eq!(canonical(&a)[at], a[at], "{at} of {a:x?}");
+            }
+        }
+        assert_eq!(canonical(&block_item(0xbeef_0025, 2, 1)), canonical(&block_item(0xbeef_0025, 2, 2)));
+        // The long form of 0026 is a property store, and other blocks hold other things.
+        for (signature, fields) in [(0xbeef_0026, 4), (0xbeef_0003, 2), (0xbeef_0027, 3), (0xdead_0026, 3)] {
+            let item = block_item(signature, fields, 1);
+            assert_eq!(canonical(&item)[..item.len()], item);
+        }
+        // Another drive or profile directory.
+        let mut drive = fake_drive_item(1);
+        drive[3] = b'D';
+        assert_ne!(canonical(&drive), canonical(&fake_drive_item(1)));
+        assert_ne!(canonical(&fake_profile_item("AppData", 1)), canonical(&fake_profile_item("Desktop", 1)));
     }
 
     #[test]
@@ -2256,8 +2393,9 @@ mod tests {
         let bytes = f.read("menu/Viewer.lnk");
         f.new_process();
         f.integration.plan_glue(&f.spec, Some(&glue)).unwrap();
+        let rebuilt = f.integration.built_shortcuts.lock().unwrap()[0].1.clone();
+        assert_same_shortcut(&bytes, &rebuilt);
         let again = f.integration.reconcile_for_recovery(&f.spec, &glue, None).unwrap();
         assert_eq!(again, glue);
-        assert!(canonical_shortcut(&bytes).is_some());
     }
 }
