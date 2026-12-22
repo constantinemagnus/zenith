@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 getrandom = "0.3"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Pure-Rust D-Bus client: no libdbus/libsecret link dependency.

@@ -123,6 +123,9 @@ impl Opts {
         args
     }
 
+    // Used for the Linux window class and the Windows AppUserModelID; macOS takes the ID
+    // from the app bundle. This also covers `DEFAULT_APP_ID`, which is only used here.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn app_id(&self) -> &str {
         self.app_id.as_deref().unwrap_or(DEFAULT_APP_ID)
     }

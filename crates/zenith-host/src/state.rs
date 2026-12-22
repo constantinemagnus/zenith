@@ -95,7 +95,8 @@ impl HostProfile {
         }
     }
 
-    #[cfg(test)]
+    /// Only the Unix `host_fs` tests use it.
+    #[cfg(all(test, unix))]
     pub fn with_protected_dirs(profile: CapabilityProfile, dirs: Vec<PathBuf>) -> Self {
         Self {
             profile,

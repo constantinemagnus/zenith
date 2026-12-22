@@ -113,6 +113,8 @@ pub(crate) type Attributes = HashMap<String, String>;
 pub(crate) enum Lookup {
     Found(Key),
     /// An entry exists, but reading it needs user interaction.
+    // Constructed by the Unix backends only.
+    #[cfg_attr(windows, allow(dead_code))]
     Locked,
     Corrupt(String),
     /// An entry exists, but the service failed after reporting it.
@@ -124,7 +126,10 @@ pub(crate) enum Lookup {
 }
 
 pub(crate) enum StoreError {
+    // `Locked` and `NoCollection` are constructed by the Unix backends only.
+    #[cfg_attr(windows, allow(dead_code))]
     Locked,
+    #[cfg_attr(windows, allow(dead_code))]
     NoCollection,
     Unreachable(String),
 }

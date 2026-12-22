@@ -276,6 +276,8 @@ impl HostBlob {
     /// Read `src` to its end into a budget-charged [`HostBlob`]. The size of the
     /// stream is unknown up front, so every growth step is charged before it is
     /// allocated and a stream that outgrows the budget is abandoned there.
+    // Outside tests, only the Wayland clipboard reads from a stream.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn try_from_reader(budget: &Arc<BlobBudget>, mut src: impl Read) -> std::result::Result<Self, String> {
         let mut out = BudgetedBuf::new(budget);
         let mut chunk = [0u8; 16 * 1024];

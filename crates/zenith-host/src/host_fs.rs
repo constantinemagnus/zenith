@@ -2350,9 +2350,13 @@ mod tests {
         let locked = t.root.join("locked");
         std::fs::create_dir(&locked).unwrap();
         t.chmod(locked, 0o000);
-        // Non-UTF-8 name: skipped without failing the listing.
-        let bad = std::ffi::OsStr::from_bytes(b"bad\xff\xfe");
-        std::fs::write(t.root.join(bad), b"").unwrap();
+        // Non-UTF-8 name: skipped without failing the listing. Linux only: APFS refuses
+        // to create such a name (EILSEQ).
+        #[cfg(target_os = "linux")]
+        {
+            let bad = std::ffi::OsStr::from_bytes(b"bad\xff\xfe");
+            std::fs::write(t.root.join(bad), b"").unwrap();
+        }
 
         let mut e = env();
         let d = e.push_dir(&t.root);
