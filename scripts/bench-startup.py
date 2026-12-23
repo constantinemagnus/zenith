@@ -475,9 +475,17 @@ def wl_since(match, t_real_ns):
     return (delta - wrap if delta > wrap / 2 else delta) / 1000
 
 
+MARKER = re.compile(r"zenith-startup: (\d+) ([a-z-]+)\n")
+
+
 def parse_log(app, text, image_name, t_real, t_mono):
     r = {"first_frame": None, "image_frame": None, "loaded": None, "phases": {}}
     surface, attached, titled = None, False, False
+    # zenith-host marks some phases from a background thread, so with WAYLAND_DEBUG=1 a marker can
+    # land inside a Wayland message. Take the markers out first; that also restores the message.
+    for ns, phase in MARKER.findall(text):
+        r["phases"][phase] = (int(ns) - t_mono) / 1e6
+    text = MARKER.sub("", text)
     for line in text.splitlines():
         m = WL_STAMP.match(line)
         if m:
@@ -498,9 +506,6 @@ def parse_log(app, text, image_name, t_real, t_mono):
             elif ".set_title(" in msg:
                 # native: "Candela - Opening x.png…" while loading, "Candela - x.png - WxH" after.
                 titled = image_name in msg and "Opening" not in msg
-        elif line.startswith("zenith-startup: "):
-            _, ns, phase = line.split()
-            r["phases"][phase] = (int(ns) - t_mono) / 1e6
         elif app == "native" and "image opening completed" in line:
             stamp = datetime.datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
             r["loaded"] = stamp.timestamp() * 1e3 - t_real / 1e6
