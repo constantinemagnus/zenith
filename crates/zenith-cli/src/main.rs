@@ -27,10 +27,11 @@ use zenith_pkg::paths::{
 };
 use zenith_pkg::simd_lint::missing_simd_warning;
 use zenith_pkg::signing::{
-    generate_keypair_files, load_public_key_file, load_public_key_str, load_secret_key,
-    prompt_password, publisher_fingerprint,
+    PublicKey, SigningKey, Suite, generate_keypair_files, load_public_key_file, load_secret_key,
+    prompt_password,
 };
 use zenith_pkg::state::{AppState, TxJournal, VersionRecord};
+use zenith_pkg::zsig::{PinnedSigner, TofuChange, TofuOutcome, evaluate_tofu_update};
 use zenith_pkg::PkgError;
 
 fn cli_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -53,10 +54,10 @@ fn usage() -> &'static str {
     "\
 Usage:
   zenith keygen [--secret <path>] [--pub <path>] [--force] [--no-password]
-  zenith pack [<dir>] [--manifest <path>] [--wasm <path>] [--assets <dir>] -o <out.zenith> [--sign-key <secret.key>] [--pub-key <pub.key>]
-  zenith inspect <bundle.zenith> [--pubkey <pub.key>]
-  zenith install <bundle.zenith> [--yes] [--unsigned] [--pubkey <pub.key>] [--zenith-compile <bin>] [--zenith-host <bin>]
-  zenith update <bundle.zenith> [--yes] [--unsigned] [--trust-new-key] [--pubkey <pub.key>] [--zenith-compile <bin>] [--zenith-host <bin>]
+  zenith pack [<dir>] [--manifest <path>] [--wasm <path>] [--assets <dir>] -o <out.zenith> [--sign-key <secret.zkey>]... [--pub-key <pub.zpub>]...
+  zenith inspect <bundle.zenith> [--pubkey <pub.zpub>]...
+  zenith install <bundle.zenith> [--yes] [--unsigned] [--pubkey <pub.zpub>]... [--zenith-compile <bin>] [--zenith-host <bin>]
+  zenith update <bundle.zenith> [--yes] [--unsigned] [--trust-new-key] [--pubkey <pub.zpub>]... [--zenith-compile <bin>] [--zenith-host <bin>]
   zenith list
   zenith run <app-id> [--zenith-host <bin>] [-- <args>...]
   zenith rollback <app-id> [--zenith-compile <bin>] [--zenith-host <bin>]
@@ -98,6 +99,45 @@ fn take_opt_value(args: &[String], idx: &mut usize, flag: &str) -> CliResult<Str
         .ok_or_else(|| cli_err(format!("missing value after `{flag}`")))
 }
 
+fn load_public_keys(paths: &[PathBuf]) -> CliResult<Vec<PublicKey>> {
+    Ok(paths.iter().map(|p| load_public_key_file(p)).collect::<Result<_, _>>()?)
+}
+
+/// Load a secret key, asking for its passphrase only if it has one.
+fn load_signing_key(path: &Path) -> CliResult<SigningKey> {
+    match load_secret_key(path, None) {
+        Err(PkgError::EncryptedKey) => {
+            let prompt = format!("Enter passphrase for signing key `{}`: ", path.display());
+            Ok(load_secret_key(path, Some(&prompt_password(&prompt)?))?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// `<suite>:<key_id>` with the full key ID, for the user to compare.
+fn signer_label(signer: &PinnedSigner) -> String {
+    format!("{}:{}", signer.suite, signer.key_id)
+}
+
+fn signer_labels(signers: &[PinnedSigner]) -> String {
+    if signers.is_empty() {
+        return "UNSIGNED".into();
+    }
+    signers.iter().map(signer_label).collect::<Vec<_>>().join(", ")
+}
+
+/// Signer column of `zenith list`: the first signer, shortened, and how many more there are.
+fn compact_signer(record: &VersionRecord) -> String {
+    let Some(first) = record.signers.first() else {
+        return if record.unsigned { "UNSIGNED" } else { "UNKNOWN" }.into();
+    };
+    let mut out = format!("{}:{}", first.suite, first.key_id.chars().take(12).collect::<String>());
+    if record.signers.len() > 1 {
+        out.push_str(&format!(" (+{})", record.signers.len() - 1));
+    }
+    out
+}
+
 fn cmd_keygen(args: Vec<String>) -> CliResult<()> {
     let mut secret_path: Option<PathBuf> = None;
     let mut pub_path: Option<PathBuf> = None;
@@ -121,8 +161,8 @@ fn cmd_keygen(args: Vec<String>) -> CliResult<()> {
     }
 
     let default_dir = keys_dir()?;
-    let secret = secret_path.unwrap_or_else(|| default_dir.join("publisher.key"));
-    let pubk = pub_path.unwrap_or_else(|| default_dir.join("publisher.pub"));
+    let secret = secret_path.unwrap_or_else(|| default_dir.join("publisher.zkey"));
+    let pubk = pub_path.unwrap_or_else(|| default_dir.join("publisher.zpub"));
 
     if secret.parent() == Some(default_dir.as_path()) || pubk.parent() == Some(default_dir.as_path())
     {
@@ -137,18 +177,19 @@ fn cmd_keygen(args: Vec<String>) -> CliResult<()> {
             None
         } else {
             let p2 = prompt_password("Confirm passphrase: ")?;
-            if p1 != p2 {
+            if *p1 != *p2 {
                 return Err(PkgError::Signing("passphrases do not match".into()).into());
             }
             Some(p1)
         }
     };
 
-    let fp = generate_keypair_files(&secret, &pubk, password, force)?;
-    println!("Generated Ed25519 minisign keypair:");
-    println!("  secret:      {}", secret.display());
-    println!("  public:      {}", pubk.display());
-    println!("  fingerprint: {fp}");
+    let public = generate_keypair_files(&secret, &pubk, Suite::Ed25519, password.as_ref(), force)?;
+    println!("Generated key pair:");
+    println!("  secret: {}", secret.display());
+    println!("  public: {}", pubk.display());
+    println!("  suite:  {}", public.suite());
+    println!("  key_id: {}", public.key_id_hex());
     Ok(())
 }
 
@@ -158,8 +199,8 @@ fn cmd_pack(args: Vec<String>) -> CliResult<()> {
     let mut wasm_path: Option<PathBuf> = None;
     let mut assets_dir: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
-    let mut sign_key_path: Option<PathBuf> = None;
-    let mut pub_key_path: Option<PathBuf> = None;
+    let mut sign_key_paths: Vec<PathBuf> = Vec::new();
+    let mut pub_key_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -168,11 +209,11 @@ fn cmd_pack(args: Vec<String>) -> CliResult<()> {
             "--wasm" => wasm_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--wasm")?)),
             "--assets" => assets_dir = Some(PathBuf::from(take_opt_value(&args, &mut i, "--assets")?)),
             "-o" | "--output" => output_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "-o")?)),
-            "--sign-key" => sign_key_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--sign-key")?)),
-            "--pub-key" => pub_key_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--pub-key")?)),
+            "--sign-key" => sign_key_paths.push(PathBuf::from(take_opt_value(&args, &mut i, "--sign-key")?)),
+            "--pub-key" => pub_key_paths.push(PathBuf::from(take_opt_value(&args, &mut i, "--pub-key")?)),
             "-h" | "--help" => {
                 println!(
-                    "Usage: zenith pack [<dir>] [--manifest <path>] [--wasm <path>] [--assets <dir>] -o <out.zenith> [--sign-key <secret.key>] [--pub-key <pub.key>]"
+                    "Usage: zenith pack [<dir>] [--manifest <path>] [--wasm <path>] [--assets <dir>] -o <out.zenith> [--sign-key <secret.zkey>]... [--pub-key <pub.zpub>]..."
                 );
                 return Ok(());
             }
@@ -193,32 +234,18 @@ fn cmd_pack(args: Vec<String>) -> CliResult<()> {
     });
     let output_p = output_path.ok_or_else(|| cli_err("missing required `-o <out.zenith>`"))?;
 
-    let sk = if let Some(sk_path) = &sign_key_path {
-        match load_secret_key(sk_path, None) {
-            Ok(k) => Some(k),
-            Err(PkgError::EncryptedKey) => {
-                let pw = prompt_password("Enter passphrase for signing key: ")?;
-                Some(load_secret_key(sk_path, Some(pw))?)
-            }
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
-    };
-
-    let pk = if let Some(pk_path) = &pub_key_path {
-        Some(load_public_key_file(pk_path)?)
-    } else {
-        None
-    };
+    // First, so that a bad public key is reported before any passphrase prompt.
+    let expected_pubkeys = load_public_keys(&pub_key_paths)?;
+    let sign_keys =
+        sign_key_paths.iter().map(|p| load_signing_key(p)).collect::<CliResult<Vec<_>>>()?;
 
     let summary = pack_bundle(&PackInput {
         manifest_path: &manifest_p,
         wasm_path: &wasm_p,
         assets_dir: assets_p.as_deref(),
         output_path: &output_p,
-        sign_key: sk.as_ref(),
-        pub_key: pk.as_ref(),
+        sign_keys: &sign_keys,
+        expected_pubkeys: &expected_pubkeys,
     })?;
 
     println!("Packed {} {}", summary.app_id, summary.version);
@@ -226,9 +253,11 @@ fn cmd_pack(args: Vec<String>) -> CliResult<()> {
     println!("  files:       {}", summary.file_count);
     println!("  compressed:  {} bytes", summary.compressed_bytes);
     println!("  blake3:      {}", summary.content_blake3);
-    match summary.publisher_fingerprint {
-        Some(fp) => println!("  signer:      {fp}"),
-        None => println!("  signer:      UNSIGNED"),
+    if summary.signers.is_empty() {
+        println!("  signer:      UNSIGNED");
+    }
+    for signer in &summary.signers {
+        println!("  signer:      {}", signer_label(signer));
     }
     match read_regular_bounded(&wasm_p, MAX_SINGLE_FILE_BYTES)
         .map_err(|e| e.to_string())
@@ -243,14 +272,14 @@ fn cmd_pack(args: Vec<String>) -> CliResult<()> {
 
 fn cmd_inspect(args: Vec<String>) -> CliResult<()> {
     let mut bundle_path: Option<PathBuf> = None;
-    let mut pubkey_path: Option<PathBuf> = None;
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--pubkey" => pubkey_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
             "-h" | "--help" => {
-                println!("Usage: zenith inspect <bundle.zenith> [--pubkey <pub.key>]");
+                println!("Usage: zenith inspect <bundle.zenith> [--pubkey <pub.zpub>]...");
                 return Ok(());
             }
             other if !other.starts_with('-') && bundle_path.is_none() => {
@@ -262,16 +291,13 @@ fn cmd_inspect(args: Vec<String>) -> CliResult<()> {
     }
 
     let bundle_path = bundle_path.ok_or_else(|| cli_err("missing <bundle.zenith>"))?;
-    let explicit_pubkey = pubkey_path
-        .as_deref()
-        .map(load_public_key_file)
-        .transpose()?;
+    let explicit_pubkeys = load_public_keys(&pubkey_paths)?;
 
     let verified = verify_bundle(
         &bundle_path,
         &VerifyOptions {
             allow_unsigned: true,
-            explicit_pubkey,
+            explicit_pubkeys,
             ..Default::default()
         },
     )?;
@@ -316,8 +342,12 @@ fn cmd_inspect(args: Vec<String>) -> CliResult<()> {
     match &verified.signature {
         Some(sig) => {
             println!("  signature:         VALID ({:?})", sig.source);
-            println!("  publisher_fp:      {}", sig.publisher_fingerprint);
-            println!("  trusted_comment:   {}", sig.trusted_comment);
+            for signer in sig.to_pinned_signers() {
+                println!("  signer:            {}", signer_label(&signer));
+            }
+            for suite in sig.verified.ignored_unknown_suites() {
+                println!("  unverified:        {suite} (unknown to this Zenith; never pinned)");
+            }
         }
         None => println!("  signature:         UNSIGNED"),
     }
@@ -334,7 +364,11 @@ fn print_capability_summary(m: &Manifest, sig: Option<&SignatureInfo>) {
     println!("Application: {} ({})", m.app.name, m.app.id);
     println!("  Version:       {}", m.app.version);
     match sig {
-        Some(s) => println!("  Signer:        {}", s.publisher_fingerprint),
+        Some(s) => {
+            for signer in s.to_pinned_signers() {
+                println!("  Signer:        {}", signer_label(&signer));
+            }
+        }
         None => println!("  Signer:        UNSIGNED"),
     }
     println!("  Profile:       {}", m.capabilities.profile);
@@ -691,22 +725,13 @@ fn version_record_from_manifest(
     cwasm_path: String,
     signature: Option<&SignatureInfo>,
 ) -> VersionRecord {
-    let (publisher_pubkey, publisher_fingerprint, unsigned) = match signature {
-        Some(sig) => (
-            Some(sig.publisher_pubkey_box.clone()),
-            Some(sig.publisher_fingerprint.clone()),
-            false,
-        ),
-        None => (None, None, true),
-    };
     VersionRecord {
         version: manifest.app.version.clone(),
         manifest_sha256,
         wasm_blake3,
         cwasm_path,
-        publisher_pubkey,
-        publisher_fingerprint,
-        unsigned,
+        signers: signature.map(SignatureInfo::to_pinned_signers).unwrap_or_default(),
+        unsigned: signature.is_none(),
         profile: manifest.capabilities.profile.clone(),
         worker_memory_mib: manifest.runtime.worker_memory_mib,
         world: manifest.runtime.world.clone(),
@@ -1316,6 +1341,8 @@ struct TransactionalInstallOpts {
     bundle_path: PathBuf,
     verified: VerifiedBundle,
     previous_state: Option<AppState>,
+    /// The pin to store. Empty for an unsigned app.
+    trusted_signers: Vec<PinnedSigner>,
     zenith_compile_bin: PathBuf,
     zenith_host_bin: PathBuf,
 }
@@ -1394,8 +1421,7 @@ fn transactional_install(opts: TransactionalInstallOpts) -> CliResult<AppState> 
         let mut new_state = AppState {
             app_id: app_id.clone(),
             tx_id: Some(next_tmp_suffix()),
-            trusted_publisher_pubkey: current.publisher_pubkey.clone(),
-            trusted_publisher_fingerprint: current.publisher_fingerprint.clone(),
+            trusted_signers: opts.trusted_signers.clone(),
             current,
             previous,
             ..Default::default()
@@ -1451,7 +1477,7 @@ fn cmd_install(args: Vec<String>) -> CliResult<()> {
     let mut bundle_path: Option<PathBuf> = None;
     let mut yes = false;
     let mut allow_unsigned = false;
-    let mut pubkey_path: Option<PathBuf> = None;
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
     let mut compile_bin: Option<PathBuf> = None;
     let mut host_bin: Option<PathBuf> = None;
 
@@ -1460,12 +1486,12 @@ fn cmd_install(args: Vec<String>) -> CliResult<()> {
         match args[i].as_str() {
             "--yes" | "-y" => yes = true,
             "--unsigned" => allow_unsigned = true,
-            "--pubkey" => pubkey_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
             "--zenith-compile" => compile_bin = Some(PathBuf::from(take_opt_value(&args, &mut i, "--zenith-compile")?)),
             "--zenith-host" => host_bin = Some(PathBuf::from(take_opt_value(&args, &mut i, "--zenith-host")?)),
             "-h" | "--help" => {
                 println!(
-                    "Usage: zenith install <bundle.zenith> [--yes] [--unsigned] [--pubkey <pub.key>] [--zenith-compile <bin>] [--zenith-host <bin>]"
+                    "Usage: zenith install <bundle.zenith> [--yes] [--unsigned] [--pubkey <pub.zpub>]... [--zenith-compile <bin>] [--zenith-host <bin>]"
                 );
                 return Ok(());
             }
@@ -1478,16 +1504,13 @@ fn cmd_install(args: Vec<String>) -> CliResult<()> {
     }
 
     let bundle_path = bundle_path.ok_or_else(|| cli_err("missing <bundle.zenith>"))?;
-    let explicit_pubkey = pubkey_path
-        .as_deref()
-        .map(load_public_key_file)
-        .transpose()?;
+    let explicit_pubkeys = load_public_keys(&pubkey_paths)?;
 
     let verified = verify_bundle(
         &bundle_path,
         &VerifyOptions {
             allow_unsigned,
-            explicit_pubkey,
+            explicit_pubkeys,
             ..Default::default()
         },
     )?;
@@ -1528,10 +1551,13 @@ fn cmd_install(args: Vec<String>) -> CliResult<()> {
     let zenith_host_bin =
         discover_binary(host_bin.as_deref(), "ZENITH_HOST_BIN", "zenith-host")?;
 
+    let trusted_signers =
+        verified.signature.as_ref().map(SignatureInfo::to_pinned_signers).unwrap_or_default();
     let state = perform_transactional_install(TransactionalInstallOpts {
         bundle_path,
         verified,
         previous_state: None,
+        trusted_signers,
         zenith_compile_bin,
         zenith_host_bin,
     })?;
@@ -1563,36 +1589,39 @@ fn check_tofu_pin(
     old_state: &AppState,
     verified: &VerifiedBundle,
     trust_new_key: bool,
-) -> CliResult<bool> {
-    let app_id = &old_state.app_id;
-    let mut key_changed = false;
-    if let Some(old_pk_str) = &old_state.trusted_publisher_pubkey {
-        let old_pk = load_public_key_str(old_pk_str)?;
-        let old_fp = publisher_fingerprint(&old_pk);
-        match &verified.signature {
-            Some(sig) if sig.publisher_fingerprint != old_fp => {
-                if !trust_new_key {
-                    return Err(cli_err(format!(
-                        "publisher key mismatch for `{app_id}`: pinned {old_fp}, got {} (pass --trust-new-key to accept the new signer)",
-                        sig.publisher_fingerprint
-                    )));
-                }
-                key_changed = true;
-            }
-            None => {
-                if !trust_new_key {
-                    return Err(cli_err(format!(
-                        "refusing downgrade of signed app `{app_id}` (pinned {old_fp}) to UNSIGNED without --trust-new-key"
-                    )));
-                }
-                key_changed = true;
-            }
-            Some(_) => {}
+) -> CliResult<TofuOutcome> {
+    evaluate_tofu_update(
+        &old_state.app_id,
+        &old_state.trusted_signers,
+        verified.signature.as_ref().map(|s| &s.verified),
+        trust_new_key,
+    )
+    .map_err(|e| match e {
+        PkgError::KeyMismatch { .. } => {
+            cli_err(format!("{e} (pass --trust-new-key to accept the new signer set)"))
         }
-    } else if verified.signature.is_some() {
-        key_changed = true;
+        e => e.into(),
+    })
+}
+
+/// What an update does to the pin, for the user to approve. `None` if it stays the same.
+fn describe_tofu_change(old: &[PinnedSigner], tofu: &TofuOutcome) -> Option<String> {
+    match &tofu.change {
+        TofuChange::Unchanged => None,
+        TofuChange::UnsignedToSigned => Some(format!(
+            "NOTE: this app was unsigned so far. Updates will require its new signer:\n  {}",
+            signer_labels(&tofu.pinned)
+        )),
+        TofuChange::SuitesAdded { added } => Some(format!(
+            "NOTE: all pinned signers are unchanged. Updates will also require:\n  {}",
+            signer_labels(added)
+        )),
+        TofuChange::PinReplaced => Some(format!(
+            "WARNING: the publisher's signers changed! The pin will be replaced:\n  old: {}\n  new: {}",
+            signer_labels(old),
+            signer_labels(&tofu.pinned)
+        )),
     }
-    Ok(key_changed)
 }
 
 fn cmd_update(args: Vec<String>) -> CliResult<()> {
@@ -1600,7 +1629,7 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
     let mut yes = false;
     let mut allow_unsigned = false;
     let mut trust_new_key = false;
-    let mut pubkey_path: Option<PathBuf> = None;
+    let mut pubkey_paths: Vec<PathBuf> = Vec::new();
     let mut compile_bin: Option<PathBuf> = None;
     let mut host_bin: Option<PathBuf> = None;
 
@@ -1610,12 +1639,12 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
             "--yes" | "-y" => yes = true,
             "--unsigned" => allow_unsigned = true,
             "--trust-new-key" => trust_new_key = true,
-            "--pubkey" => pubkey_path = Some(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
+            "--pubkey" => pubkey_paths.push(PathBuf::from(take_opt_value(&args, &mut i, "--pubkey")?)),
             "--zenith-compile" => compile_bin = Some(PathBuf::from(take_opt_value(&args, &mut i, "--zenith-compile")?)),
             "--zenith-host" => host_bin = Some(PathBuf::from(take_opt_value(&args, &mut i, "--zenith-host")?)),
             "-h" | "--help" => {
                 println!(
-                    "Usage: zenith update <bundle.zenith> [--yes] [--unsigned] [--trust-new-key] [--pubkey <pub.key>] [--zenith-compile <bin>] [--zenith-host <bin>]"
+                    "Usage: zenith update <bundle.zenith> [--yes] [--unsigned] [--trust-new-key] [--pubkey <pub.zpub>]... [--zenith-compile <bin>] [--zenith-host <bin>]"
                 );
                 return Ok(());
             }
@@ -1628,17 +1657,14 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
     }
 
     let bundle_path = bundle_path.ok_or_else(|| cli_err("missing <bundle.zenith>"))?;
-    let explicit_pubkey = pubkey_path
-        .as_deref()
-        .map(load_public_key_file)
-        .transpose()?;
+    let explicit_pubkeys = load_public_keys(&pubkey_paths)?;
 
     // First verify bundle without TOFU pin so we can locate app.id and load existing state.
     let verified = verify_bundle(
         &bundle_path,
         &VerifyOptions {
             allow_unsigned,
-            explicit_pubkey: explicit_pubkey.clone(),
+            explicit_pubkeys,
             ..Default::default()
         },
     )?;
@@ -1657,14 +1683,16 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
     }
     let mut old_state = AppState::load(app_id)?;
 
-    // Enforce TOFU publisher key pinning.
-    let key_changed = check_tofu_pin(&old_state, &verified, trust_new_key)?;
+    // Enforce TOFU pinning of the publisher's signers.
+    let mut tofu = check_tofu_pin(&old_state, &verified, trust_new_key)?;
     let caps_changed = capabilities_changed(&old_state, &verified.manifest);
-    let needs_prompt = key_changed || caps_changed || verified.signature.is_none();
+    let needs_prompt = !matches!(tofu.change, TofuChange::Unchanged)
+        || caps_changed
+        || verified.signature.is_none();
 
     if needs_prompt {
-        if key_changed {
-            println!("WARNING: publisher signing key changed!");
+        if let Some(change) = describe_tofu_change(&old_state.trusted_signers, &tofu) {
+            println!("{change}");
         }
         if caps_changed {
             println!("WARNING: application capabilities changed!");
@@ -1692,7 +1720,7 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
                     "`{app_id}` state changed concurrently; please re-run `zenith update`"
                 )));
             }
-            let _ = check_tofu_pin(&reloaded, &verified, trust_new_key)?;
+            tofu = check_tofu_pin(&reloaded, &verified, trust_new_key)?;
             old_state = reloaded;
         }
     }
@@ -1706,6 +1734,7 @@ fn cmd_update(args: Vec<String>) -> CliResult<()> {
         bundle_path,
         verified,
         previous_state: Some(old_state),
+        trusted_signers: tofu.pinned,
         zenith_compile_bin,
         zenith_host_bin,
     })?;
@@ -1740,20 +1769,13 @@ fn cmd_list(args: Vec<String>) -> CliResult<()> {
         return Ok(());
     }
 
-    println!("{:<32} {:<12} {:<8} {:<14} COMMAND", "APP ID", "VERSION", "PROFILE", "SIGNER");
+    println!("{:<32} {:<12} {:<8} {:<26} COMMAND", "APP ID", "VERSION", "PROFILE", "SIGNER");
     for st in states {
         let cur = &st.current;
-        let signer = if cur.unsigned {
-            "UNSIGNED".to_string()
-        } else {
-            cur.publisher_fingerprint
-                .as_deref()
-                .map(|fp| fp.chars().take(12).collect())
-                .unwrap_or_else(|| "UNKNOWN".to_string())
-        };
+        let signer = compact_signer(cur);
         let cmd = st.command.as_deref().unwrap_or("-");
         println!(
-            "{:<32} {:<12} {:<8} {:<14} {}",
+            "{:<32} {:<12} {:<8} {:<26} {}",
             st.app_id, cur.version, cur.profile, signer, cmd
         );
     }
@@ -1897,8 +1919,7 @@ fn build_rollback_state(
     let mut state = AppState {
         app_id: old_state.app_id.clone(),
         tx_id: Some(next_tmp_suffix()),
-        trusted_publisher_pubkey: old_state.trusted_publisher_pubkey.clone(),
-        trusted_publisher_fingerprint: old_state.trusted_publisher_fingerprint.clone(),
+        trusted_signers: old_state.trusted_signers.clone(),
         current: rolled_current,
         previous: Some(old_state.current.clone()),
         ..Default::default()
@@ -2017,7 +2038,8 @@ fn cwasm_is_shared_by_other_app(cwasm_path: &str, exclude_app_id: &str) -> bool 
     };
     for entry in entries.flatten() {
         let state_path = entry.path().join("state.toml");
-        if let Ok(st) = AppState::load_from_path(&state_path)
+        // An app with a minisign pin cannot be updated any more, but its launcher still works.
+        if let Ok(st) = AppState::load_for_uninstall_from_path(&state_path)
             && st.app_id != exclude_app_id
             && (st.current.cwasm_path == cwasm_path
                 || st
@@ -2029,6 +2051,18 @@ fn cwasm_is_shared_by_other_app(cwasm_path: &str, exclude_app_id: &str) -> bool 
         }
     }
     false
+}
+
+/// Refuse a journal that names another app anywhere: its files are not ours to remove.
+fn check_journal_owner(tx: &TxJournal, tx_path: &Path, app_id: &str) -> CliResult<()> {
+    let states = tx.previous_state.iter().chain([&tx.target_state]);
+    match [&tx.app_id].into_iter().chain(states.map(|st| &st.app_id)).find(|id| *id != app_id) {
+        Some(other) => Err(cli_err(format!(
+            "`{}` belongs to `{other}`, not `{app_id}`; nothing was changed",
+            tx_path.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn cmd_uninstall(args: Vec<String>) -> CliResult<()> {
@@ -2056,39 +2090,70 @@ fn cmd_uninstall(args: Vec<String>) -> CliResult<()> {
     let root = app_dir(&app_id)?;
     let _app_lock = acquire_app_lock(&app_id)?;
     check_app_id_spelling(&app_id, false)?;
-    recover_incomplete_tx(&app_id, None)?;
-    if !app_state_path(&app_id)?.exists() {
+    // A journal from the time of minisign cannot be recovered, and its error message sends
+    // the user here. Instead, remove what either of its states may have left behind.
+    let legacy_tx = match recover_incomplete_tx(&app_id, None) {
+        Ok(()) => None,
+        Err(e) if matches!(e.downcast_ref(), Some(PkgError::LegacyMinisignState(_))) => {
+            let tx_path = tx_journal_path(&app_id)?;
+            let tx = TxJournal::load_for_uninstall_from_path(&tx_path)?;
+            if let Some(tx) = &tx {
+                check_journal_owner(tx, &tx_path, &app_id)?;
+            }
+            tx
+        }
+        Err(e) => return Err(e),
+    };
+    let state_path = app_state_path(&app_id)?;
+    if legacy_tx.is_none() && !state_path.exists() {
         return Err(cli_err(format!("`{app_id}` is not installed")));
     }
-    // Recovery may have converged without managing to drop the journal. Left
-    // behind, it would bring the app back.
-    TxJournal::remove(&app_id)?;
     // An unreadable state must not prevent uninstalling, but another app's does.
-    let state = AppState::load_from_path(&app_state_path(&app_id)?).ok();
-    if let Some(st) = &state {
-        if st.app_id != app_id {
+    let state = match AppState::load_for_uninstall_from_path(&state_path) {
+        Ok(st) if st.app_id != app_id => {
             return Err(cli_err(format!("`{app_id}` is not installed, but `{}` is", st.app_id)));
         }
-        let glue = glue_from_state(st);
-        PlatformIntegration::current()?.remove(&app_id, &glue)?;
+        Ok(st) => Some(st),
+        Err(e) => {
+            if state_path.exists() {
+                eprintln!(
+                    "zenith: warning: could not read state.toml ({e}); skipping OS integration removal"
+                );
+            }
+            None
+        }
+    };
+
+    // Nothing is deleted before this point. The states can name the same files with different
+    // contents, so start with one that matches the disk: the others then find nothing left,
+    // instead of taking the files for modified ones.
+    let mut states: Vec<&AppState> = state.iter().collect();
+    if let Some(tx) = &legacy_tx {
+        states.extend(tx.previous_state.iter().chain([&tx.target_state]));
+    }
+    states.sort_by_cached_key(|st| !state_glue_all_converged(st));
+    for st in &states {
+        PlatformIntegration::current()?.remove(&app_id, &glue_from_state(st))?;
     }
 
     // Collect candidate cwasm paths before removing state.toml.
     let mut cwasm_candidates: Vec<String> = Vec::new();
-    if purge && let Some(st) = &state {
-        cwasm_candidates.push(st.current.cwasm_path.clone());
-        if let Some(prev) = &st.previous
-            && !cwasm_candidates.contains(&prev.cwasm_path)
-        {
-            cwasm_candidates.push(prev.cwasm_path.clone());
+    if purge {
+        for record in states.iter().flat_map(|st| [Some(&st.current), st.previous.as_ref()]).flatten() {
+            if !cwasm_candidates.contains(&record.cwasm_path) {
+                cwasm_candidates.push(record.cwasm_path.clone());
+            }
         }
     }
 
     // First, so that an interrupted removal does not leave one that blocks reinstalling.
-    if let Some(st) = &state {
+    for st in &states {
         remove_current_link_if_target(&root.join("current"), Path::new(&st.current.version))?;
     }
-    fs::remove_dir_all(&root)?;
+    // Recovery may have converged without managing to drop the journal. Left
+    // behind, it would bring the app back.
+    TxJournal::remove(&app_id)?;
+    remove_dir_if_exists(&root)?;
 
     if purge && !cwasm_candidates.is_empty() {
         let _aot_lock = acquire_aot_lock()?;
@@ -2111,6 +2176,42 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use zenith_pkg::cwasm_meta::blake3_hex;
+
+    fn pin(digit: &str) -> PinnedSigner {
+        PinnedSigner { suite: "ed25519".into(), key_id: digit.repeat(64) }
+    }
+
+    #[test]
+    fn signers_are_shortened_only_in_the_list() {
+        let record = |signers: &[PinnedSigner], unsigned| VersionRecord {
+            signers: signers.to_vec(),
+            unsigned,
+            ..Default::default()
+        };
+        assert_eq!(compact_signer(&record(&[], true)), "UNSIGNED");
+        assert_eq!(compact_signer(&record(&[], false)), "UNKNOWN");
+        assert_eq!(compact_signer(&record(&[pin("a")], false)), "ed25519:aaaaaaaaaaaa");
+        assert_eq!(compact_signer(&record(&[pin("a"), pin("b"), pin("c")], false)), "ed25519:aaaaaaaaaaaa (+2)");
+        assert_eq!(signer_label(&pin("a")), format!("ed25519:{}", "a".repeat(64)));
+    }
+
+    #[test]
+    fn each_pin_change_is_described_differently() {
+        let describe = |change, old: &[PinnedSigner], new: &[PinnedSigner]| {
+            describe_tofu_change(old, &TofuOutcome { change, pinned: new.to_vec() })
+        };
+        assert_eq!(describe(TofuChange::Unchanged, &[pin("a")], &[pin("a")]), None);
+        let first = describe(TofuChange::UnsignedToSigned, &[], &[pin("a")]).unwrap();
+        assert!(first.contains("was unsigned") && first.contains(&signer_label(&pin("a"))), "{first}");
+        let added = TofuChange::SuitesAdded { added: vec![pin("b")] };
+        let added = describe(added, &[pin("a")], &[pin("a"), pin("b")]).unwrap();
+        assert!(added.contains("also require") && added.contains(&signer_label(&pin("b"))), "{added}");
+        assert!(!added.contains(&signer_label(&pin("a"))), "{added}");
+        let replaced = describe(TofuChange::PinReplaced, &[pin("a")], &[pin("b")]).unwrap();
+        assert!(replaced.starts_with("WARNING") && replaced.contains(&signer_label(&pin("a"))), "{replaced}");
+        let dropped = describe(TofuChange::PinReplaced, &[pin("a")], &[]).unwrap();
+        assert!(dropped.contains("new: UNSIGNED"), "{dropped}");
+    }
 
     #[test]
     fn discover_binary_flag_canonicalizes_and_errors_on_missing() {
@@ -2356,8 +2457,7 @@ workers = false
             manifest_sha256: zenith_pkg::cwasm_meta::sha256_file(&manifest_path).unwrap(),
             wasm_blake3: hash_file_blake3(&wasm_path).unwrap(),
             cwasm_path: "/tmp/old.cwasm".into(),
-            publisher_pubkey: Some("OLD_KEY".into()),
-            publisher_fingerprint: Some("old_fp".into()),
+            signers: vec![pin("a")],
             unsigned: false,
             profile: "strict".into(),
             worker_memory_mib: 64,
@@ -2377,12 +2477,10 @@ workers = false
         // Signer identity preserved on rollback (never overwritten by newer current version)
         let old_state = AppState {
             app_id: "com.example.rb".into(),
-            trusted_publisher_pubkey: Some("NEW_KEY".into()),
-            trusted_publisher_fingerprint: Some("new_fp".into()),
+            trusted_signers: vec![pin("b")],
             current: VersionRecord {
                 version: "2.0.0".into(),
-                publisher_pubkey: Some("NEW_KEY".into()),
-                publisher_fingerprint: Some("new_fp".into()),
+                signers: vec![pin("b")],
                 unsigned: false,
                 ..Default::default()
             },
@@ -2396,11 +2494,14 @@ workers = false
             &InstalledGlue::default(),
         );
         assert_eq!(rolled.current.version, "1.0.0");
-        assert_eq!(rolled.current.publisher_fingerprint.as_deref(), Some("old_fp"));
-        assert_eq!(rolled.current.publisher_pubkey.as_deref(), Some("OLD_KEY"));
+        assert_eq!(rolled.current.signers, [pin("a")]);
         assert_eq!(rolled.previous.as_ref().unwrap().version, "2.0.0");
-        assert_eq!(rolled.previous.as_ref().unwrap().publisher_fingerprint.as_deref(), Some("new_fp"));
-        assert_eq!(rolled.trusted_publisher_fingerprint.as_deref(), Some("new_fp"));
+        assert_eq!(rolled.previous.as_ref().unwrap().signers, [pin("b")]);
+        // The pin stays, and the state still loads although the signers differ.
+        assert_eq!(rolled.trusted_signers, [pin("b")]);
+        let state_path = dir.join("state.toml");
+        rolled.save_to_path(&state_path).unwrap();
+        assert_eq!(AppState::load_from_path(&state_path).unwrap(), rolled);
 
         // Tampered app.wasm fails verification
         fs::write(&wasm_path, b"\0asm\x01\x00\x00\x00TAMPERED").unwrap();
@@ -2914,7 +3015,7 @@ command = "f08"
         let f = RecoveryFixture::new();
         let repinned = AppState {
             tx_id: Some("tx-again".into()),
-            trusted_publisher_pubkey: Some("K2".into()),
+            trusted_signers: vec![pin("c")],
             ..f.v2.clone()
         };
         f.journal("update", &repinned, Some(".backup-1"));

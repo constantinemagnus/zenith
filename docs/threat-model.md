@@ -36,15 +36,24 @@ work can slow the whole desktop.
 
 ## Signatures: trust on first use
 
-Bundles are signed with minisign Ed25519 keys. `zenith install` checks that a bundle matches its
-signature and refuses unsigned ones unless you pass `--unsigned`. `zenith update` refuses a
-different or missing signer unless you pass `--trust-new-key`. An app first installed unsigned has no
-pinned key: `--unsigned` updates keep working, and its first signed update pins whichever key signed it
-(after a prompt, unless you pass `--yes`). `rollback` keeps the current pin.
+Bundles are signed with Ed25519 in Zenith's own `.zsig` format. The signature is `app.zsig` inside the
+bundle or a `<bundle>.zsig` file next to it; if both exist, both must be valid and agree. It covers the
+app's ID and version, a hash of the bundle's contents and the list of signers, and it contains each
+signer's public key.
+
+`zenith install` checks that a bundle matches its signature and refuses unsigned ones unless you pass
+`--unsigned`. That flag only admits bundles that have no signature. An invalid one is always refused,
+and so is one that uses only algorithms this version of Zenith does not know.
+
+`zenith update` refuses a different or missing signer unless you pass `--trust-new-key`. An app first
+installed unsigned has no pinned key: `--unsigned` updates keep working, and its first signed update
+pins whichever key signed it (after a prompt, unless you pass `--yes`). `rollback` keeps the current
+pin.
 
 - **The first install is not authenticated.** The bundle carries its own public key, so a valid
   signature proves only that the holder of *some* key made it. Pass `--pubkey` with a key obtained
-  from somewhere else, or compare the fingerprint that Zenith prints.
+  from somewhere else, or compare the key ID that Zenith prints. `--pubkey` can be repeated: every key
+  given must have signed the bundle, and an unsigned bundle is refused even with `--unsigned`.
 - There is no revocation and no protection against rollback: an older bundle signed with the same
   key installs as an update.
 - A signature says who built the app, not that it is safe.

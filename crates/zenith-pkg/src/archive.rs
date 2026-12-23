@@ -3,16 +3,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use minisign::{PublicKey, SecretKey, SignatureBox};
 use tar::{Archive, Builder, EntryType, Header};
 use zenith_keystore::fsutil::is_windows_reserved_device_name;
 
-use crate::cwasm_meta::open_regular_nofollow_read;
+use crate::cwasm_meta::{hex_lower, open_regular_nofollow_read};
 use crate::manifest::Manifest;
-use crate::paths::{sibling_temp_path};
-use crate::signing::{
-    load_public_key_str, public_key_box_string, publisher_fingerprint, sign_content_digest,
-    verify_content_digest,
+use crate::paths::sibling_temp_path;
+use crate::signing::read_small_file;
+use crate::zsig::{
+    MAX_ZSIG_FILE_BYTES, PinnedSigner, PublicKey, SigningKey, VerifiedSignatureSet, encode_zsig,
+    evaluate_tofu_update, sign_bundle_transcript, verify_embedded_and_detached_zsig,
 };
 use crate::{PkgError, Result};
 
@@ -20,12 +20,11 @@ pub const MAX_COMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SINGLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-pub const MAX_SIG_BYTES: u64 = 64 * 1024;
-pub const MAX_PUBKEY_BYTES: u64 = 16 * 1024;
 pub const MAX_ENTRY_COUNT: usize = 2048;
 
 const ZSTD_WINDOW_LOG_MAX: u32 = 27; // 128 MiB max back-reference window
 const CONTENT_DIGEST_PREFIX: &str = "zenith-pkg-v1\n";
+const SIGNATURE_ENTRY: &str = "app.zsig";
 
 /// A reader that hard-caps total bytes yielded BEFORE the consumer allocates or parses them.
 pub struct CappedReader<R> {
@@ -81,10 +80,15 @@ pub enum SignatureSource {
 
 #[derive(Debug, Clone)]
 pub struct SignatureInfo {
-    pub publisher_pubkey_box: String,
-    pub publisher_fingerprint: String,
-    pub trusted_comment: String,
+    pub verified: VerifiedSignatureSet,
+    /// `Embedded` also if an equal detached signature exists.
     pub source: SignatureSource,
+}
+
+impl SignatureInfo {
+    pub fn to_pinned_signers(&self) -> Vec<PinnedSigner> {
+        self.verified.to_pinned_signers()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -100,11 +104,14 @@ pub struct VerifiedBundle {
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
+    /// Accept a bundle that has no signature. One that does not verify is always an error.
     pub allow_unsigned: bool,
-    pub explicit_pubkey: Option<PublicKey>,
+    /// Keys that must all have signed the bundle, even if `allow_unsigned` is set.
+    pub explicit_pubkeys: Vec<PublicKey>,
+    /// Defaults to `<bundle>.zsig`, if that exists.
     pub detached_sig_path: Option<PathBuf>,
-    /// Existing pinned publisher key for TOFU update verification.
-    pub pinned_pubkey: Option<PublicKey>,
+    /// Pinned signers of the installed app that the bundle must satisfy (TOFU).
+    pub pinned_signers: Vec<PinnedSigner>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,8 +120,10 @@ pub struct PackInput<'a> {
     pub wasm_path: &'a Path,
     pub assets_dir: Option<&'a Path>,
     pub output_path: &'a Path,
-    pub sign_key: Option<&'a SecretKey>,
-    pub pub_key: Option<&'a PublicKey>,
+    /// At most one key per suite. Empty packs an unsigned bundle.
+    pub sign_keys: &'a [SigningKey],
+    /// Public keys that must belong to `sign_keys`, in any order.
+    pub expected_pubkeys: &'a [PublicKey],
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +133,8 @@ pub struct PackSummary {
     pub content_blake3: String,
     pub file_count: usize,
     pub compressed_bytes: u64,
-    pub publisher_fingerprint: Option<String>,
+    /// Sorted by suite. Empty if the bundle is unsigned.
+    pub signers: Vec<PinnedSigner>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +142,6 @@ enum PathRole {
     Manifest,
     Wasm,
     Signature,
-    PublisherPub,
     AssetFile,
     AssetDir,
 }
@@ -214,8 +223,7 @@ fn validate_and_classify_path(raw: &[u8], is_dir: bool) -> Result<(String, PathR
     let role = match trimmed {
         "manifest.toml" => PathRole::Manifest,
         "app.wasm" => PathRole::Wasm,
-        "app.minisig" => PathRole::Signature,
-        "publisher.pub" => PathRole::PublisherPub,
+        SIGNATURE_ENTRY => PathRole::Signature,
         p if p.starts_with("assets/") => PathRole::AssetFile,
         other => {
             return Err(PkgError::InvalidArchive(format!(
@@ -281,62 +289,12 @@ fn check_case_collisions(files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> R
     check_prefix_collisions(&fold(files)?, &fold(dirs)?)
 }
 
-fn read_detached_signature(path: &Path) -> Result<SignatureBox> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = opts.open(path).map_err(|e| {
-        PkgError::Signing(format!(
-            "cannot open detached signature `{}`: {e}",
-            path.display()
-        ))
-    })?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(PkgError::Signing(format!(
-            "detached signature `{}` is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_SIG_BYTES {
-        return Err(PkgError::LimitExceeded(format!(
-            "detached signature `{}` exceeds limit of {MAX_SIG_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let cap = usize::try_from(meta.len().min(MAX_SIG_BYTES).saturating_add(1)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(MAX_SIG_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SIG_BYTES {
-        return Err(PkgError::LimitExceeded(format!(
-            "detached signature `{}` exceeds limit of {MAX_SIG_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let s = std::str::from_utf8(&bytes).map_err(|_| {
-        PkgError::Signing(format!(
-            "detached signature `{}` is not valid UTF-8",
-            path.display()
-        ))
-    })?;
-    SignatureBox::from_string(s).map_err(|e| {
-        PkgError::Signing(format!(
-            "invalid detached signature `{}`: {e}",
-            path.display()
-        ))
-    })
-}
-
-/// Deterministic canonical content digest over `manifest.toml`, `app.wasm`, and `assets/**`
-/// (excluding `app.minisig` and `publisher.pub`).
-pub fn build_canonical_content_digest(entries: &BTreeMap<String, (u64, String)>) -> (Vec<u8>, String) {
+/// Digest over the paths, sizes and hashes of `manifest.toml`, `app.wasm` and `assets/**`:
+/// everything except the signature itself.
+pub fn build_canonical_content_digest(entries: &BTreeMap<String, (u64, String)>) -> [u8; 32] {
     let mut out = String::from(CONTENT_DIGEST_PREFIX);
     for (path, (len, hash_hex)) in entries {
-        if path == "app.minisig" || path == "publisher.pub" {
+        if path == SIGNATURE_ENTRY {
             continue;
         }
         out.push_str(path);
@@ -346,9 +304,7 @@ pub fn build_canonical_content_digest(entries: &BTreeMap<String, (u64, String)>)
         out.push_str(hash_hex);
         out.push('\n');
     }
-    let bytes = out.into_bytes();
-    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
-    (bytes, blake3_hex)
+    *blake3::hash(out.as_bytes()).as_bytes()
 }
 
 pub fn hash_file_blake3(path: &Path, limit: u64) -> Result<(u64, String)> {
@@ -465,9 +421,37 @@ fn append_tar_file<W: Write>(builder: &mut Builder<W>, archive_path: &str, src: 
     Ok(())
 }
 
-/// Pack `manifest.toml`, `app.wasm`, optional `assets/**`, and optional Ed25519 signature
+/// Check that every expected public key belongs to one of the signing keys. Their order does
+/// not matter.
+fn check_expected_pubkeys(sign_keys: &[SigningKey], expected: &[PublicKey]) -> Result<()> {
+    if sign_keys.is_empty() && !expected.is_empty() {
+        return Err(PkgError::Signing("--pub-key requires --sign-key".into()));
+    }
+    let mut suites = BTreeSet::new();
+    for pk in expected {
+        if !suites.insert(pk.suite()) {
+            return Err(PkgError::Signing(format!(
+                "more than one --pub-key of suite `{}`",
+                pk.suite()
+            )));
+        }
+        // Compares the suite, the key ID and the key itself.
+        if !sign_keys.iter().any(|sk| sk.public_key() == pk) {
+            return Err(PkgError::Signing(format!(
+                "--pub-key {}:{} does not match any --sign-key",
+                pk.suite(),
+                pk.key_id_hex()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pack `manifest.toml`, `app.wasm`, optional `assets/**`, and an optional signature (`app.zsig`)
 /// into a deterministic `.zenith` (`.tar.zst`) bundle atomically.
 pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
+    check_expected_pubkeys(input.sign_keys, input.expected_pubkeys)?;
+
     let manifest_bytes = fs::read(input.manifest_path)?;
     if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(PkgError::LimitExceeded(format!(
@@ -523,41 +507,25 @@ pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
         digest_entries.insert(archive_path.clone(), (len, hash_hex));
     }
 
-    let (canonical_digest, content_blake3) = build_canonical_content_digest(&digest_entries);
+    let content_blake3 = build_canonical_content_digest(&digest_entries);
 
-    let (sig_bytes, pub_bytes, pub_fp) = if let Some(sk) = input.sign_key {
-        let derived_pk = PublicKey::from_secret_key(sk)
-            .map_err(|e| PkgError::Signing(format!("failed to derive public key: {e}")))?;
-        if let Some(explicit_pk) = input.pub_key
-            && explicit_pk != &derived_pk
-        {
-            return Err(PkgError::Signing(
-                "provided --pub-key does not match --sign-key".into(),
-            ));
-        }
-        let sig_box = sign_content_digest(
-            sk,
-            Some(&derived_pk),
-            &canonical_digest,
+    let mut file_count = files.len();
+    let mut signature: Option<String> = None;
+    let mut signers = Vec::new();
+    if !input.sign_keys.is_empty() {
+        let doc = sign_bundle_transcript(
+            input.sign_keys,
             &manifest.app.id,
             &manifest.app.version,
             &content_blake3,
         )?;
-        let sig_str = sig_box.into_string();
-        let pk_str = public_key_box_string(&derived_pk)?;
-        let fp = publisher_fingerprint(&derived_pk);
-        (
-            Some(sig_str.into_bytes()),
-            Some(pk_str.into_bytes()),
-            Some(fp),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    let mut file_count = files.len();
-    if sig_bytes.is_some() {
-        file_count += 2;
+        signature = Some(encode_zsig(&doc)?);
+        signers = doc
+            .signatures
+            .iter()
+            .map(|sig| PinnedSigner { suite: sig.suite.clone(), key_id: hex_lower(&sig.key_id) })
+            .collect();
+        file_count += 1;
     }
     if file_count > MAX_ENTRY_COUNT {
         return Err(PkgError::LimitExceeded(format!(
@@ -590,9 +558,8 @@ pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
             let (len, _) = digest_entries[archive_path];
             append_tar_file(&mut builder, archive_path, src_path, len)?;
         }
-        if let (Some(sig), Some(pk)) = (&sig_bytes, &pub_bytes) {
-            append_tar_bytes(&mut builder, "app.minisig", sig)?;
-            append_tar_bytes(&mut builder, "publisher.pub", pk)?;
+        if let Some(signature) = &signature {
+            append_tar_bytes(&mut builder, SIGNATURE_ENTRY, signature.as_bytes())?;
         }
 
         let encoder = builder.into_inner()?;
@@ -615,10 +582,10 @@ pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
         Ok(compressed_bytes) => Ok(PackSummary {
             app_id: manifest.app.id,
             version: manifest.app.version,
-            content_blake3,
+            content_blake3: hex_lower(&content_blake3),
             file_count,
             compressed_bytes,
-            publisher_fingerprint: pub_fp,
+            signers,
         }),
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
@@ -674,12 +641,12 @@ fn read_bounded_entry<R: Read>(entry: &mut R, limit: u64, label: &str) -> Result
 
 fn default_detached_sig_path(bundle_path: &Path) -> PathBuf {
     let mut os = bundle_path.as_os_str().to_os_string();
-    os.push(".minisig");
+    os.push(".zsig");
     PathBuf::from(os)
 }
 
 /// Pass 1 verification: validates every tar header, size/count cap, path safety, manifest schema,
-/// icon existence, Ed25519 signature, and optional TOFU pinned key — with ZERO disk writes.
+/// icon existence, signatures, and optional TOFU pinned signers — with ZERO disk writes.
 pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<VerifiedBundle> {
     let (compressed_bytes, mut archive) = open_capped_zstd_tar(bundle_path)?;
 
@@ -690,7 +657,6 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut embedded_sig_bytes: Option<Vec<u8>> = None;
-    let mut embedded_pub_bytes: Option<Vec<u8>> = None;
 
     for raw_entry in archive.entries()? {
         entry_count += 1;
@@ -733,8 +699,7 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
 
         let file_limit = match role {
             PathRole::Manifest => MAX_MANIFEST_BYTES,
-            PathRole::Signature => MAX_SIG_BYTES,
-            PathRole::PublisherPub => MAX_PUBKEY_BYTES,
+            PathRole::Signature => MAX_ZSIG_FILE_BYTES,
             PathRole::Wasm | PathRole::AssetFile => MAX_SINGLE_FILE_BYTES,
             PathRole::AssetDir => unreachable!(),
         };
@@ -753,17 +718,10 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
                 (len, hash)
             }
             PathRole::Signature => {
-                let bytes = read_bounded_entry(&mut entry, file_limit, "app.minisig")?;
+                let bytes = read_bounded_entry(&mut entry, file_limit, SIGNATURE_ENTRY)?;
                 let hash = blake3::hash(&bytes).to_hex().to_string();
                 let len = bytes.len() as u64;
                 embedded_sig_bytes = Some(bytes);
-                (len, hash)
-            }
-            PathRole::PublisherPub => {
-                let bytes = read_bounded_entry(&mut entry, file_limit, "publisher.pub")?;
-                let hash = blake3::hash(&bytes).to_hex().to_string();
-                let len = bytes.len() as u64;
-                embedded_pub_bytes = Some(bytes);
                 (len, hash)
             }
             PathRole::Wasm | PathRole::AssetFile => {
@@ -818,101 +776,48 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
     manifest.validate_new_bundle()?;
     manifest.validate_against_assets(&file_paths)?;
 
-    let (canonical_digest, content_blake3) = build_canonical_content_digest(&entries);
+    let content_blake3 = build_canonical_content_digest(&entries);
 
-    // Resolve signature source (embedded first, then explicit/auto detached).
-    let detached_candidate = opts
-        .detached_sig_path
-        .clone()
-        .or_else(|| {
-            let p = default_detached_sig_path(bundle_path);
-            p.is_file().then_some(p)
-        });
+    // Looked for even if there is an embedded signature, because the two must agree. Anything
+    // at the default path counts, so that a link or a device there is an error.
+    let detached_path = opts.detached_sig_path.clone().or_else(|| {
+        let p = default_detached_sig_path(bundle_path);
+        p.symlink_metadata().is_ok().then_some(p)
+    });
+    let detached_sig_bytes = detached_path
+        .map(|p| read_small_file(&p, "detached signature", MAX_ZSIG_FILE_BYTES))
+        .transpose()?;
 
-    let sig_and_source: Option<(SignatureBox, SignatureSource)> = match (
-        embedded_sig_bytes,
-        detached_candidate,
-    ) {
-        (Some(bytes), _) => {
-            let s = std::str::from_utf8(&bytes)
-                .map_err(|_| PkgError::Signing("app.minisig is not valid UTF-8".into()))?;
-            let sig_box = SignatureBox::from_string(s)
-                .map_err(|e| PkgError::Signing(format!("invalid app.minisig: {e}")))?;
-            Some((sig_box, SignatureSource::Embedded))
+    let signature = verify_embedded_and_detached_zsig(
+        embedded_sig_bytes.as_deref(),
+        detached_sig_bytes.as_ref().map(|bytes| bytes.as_slice()),
+        &manifest.app.id,
+        &manifest.app.version,
+        &content_blake3,
+        &opts.explicit_pubkeys,
+    )?
+    .map(|(verified, is_embedded)| SignatureInfo {
+        verified,
+        source: if is_embedded { SignatureSource::Embedded } else { SignatureSource::Detached },
+    });
+    if signature.is_none() {
+        if !opts.explicit_pubkeys.is_empty() {
+            return Err(PkgError::Signing(
+                "the bundle is unsigned, so it cannot match the given --pubkey".into(),
+            ));
         }
-        (None, Some(path)) => {
-            let sig_box = read_detached_signature(&path)?;
-            Some((sig_box, SignatureSource::Detached))
+        if !opts.allow_unsigned {
+            return Err(PkgError::Unsigned);
         }
-        (None, None) => None,
-    };
-
-    let signature = match sig_and_source {
-        None => {
-            if !opts.allow_unsigned {
-                return Err(PkgError::Unsigned);
-            }
-            None
-        }
-        Some((sig_box, source)) => {
-            let embedded_pk = match embedded_pub_bytes {
-                Some(bytes) => {
-                    let s = std::str::from_utf8(&bytes)
-                        .map_err(|_| PkgError::Signing("publisher.pub is not valid UTF-8".into()))?;
-                    Some(load_public_key_str(s)?)
-                }
-                None => None,
-            };
-
-            let pk = match (&opts.explicit_pubkey, &embedded_pk) {
-                (Some(explicit), Some(embedded)) => {
-                    if explicit != embedded {
-                        return Err(PkgError::KeyMismatch {
-                            expected: publisher_fingerprint(explicit),
-                            got: publisher_fingerprint(embedded),
-                        });
-                    }
-                    explicit.clone()
-                }
-                (Some(explicit), None) => explicit.clone(),
-                (None, Some(embedded)) => embedded.clone(),
-                (None, None) => {
-                    return Err(PkgError::Signing(
-                        "bundle is signed but missing `publisher.pub` (supply --pubkey)".into(),
-                    ));
-                }
-            };
-
-            if let Some(pinned) = &opts.pinned_pubkey
-                && pinned != &pk
-            {
-                return Err(PkgError::KeyMismatch {
-                    expected: publisher_fingerprint(pinned),
-                    got: publisher_fingerprint(&pk),
-                });
-            }
-
-            let comment = verify_content_digest(
-                &pk,
-                &sig_box,
-                &canonical_digest,
-                &manifest.app.id,
-                &manifest.app.version,
-                &content_blake3,
-            )?;
-
-            Some(SignatureInfo {
-                publisher_pubkey_box: public_key_box_string(&pk)?,
-                publisher_fingerprint: publisher_fingerprint(&pk),
-                trusted_comment: comment,
-                source,
-            })
-        }
-    };
+    }
+    if !opts.pinned_signers.is_empty() {
+        let verified = signature.as_ref().map(|s| &s.verified);
+        evaluate_tofu_update(&manifest.app.id, &opts.pinned_signers, verified, false)?;
+    }
 
     Ok(VerifiedBundle {
         manifest,
-        content_blake3,
+        content_blake3: hex_lower(&content_blake3),
         entries,
         signature,
         compressed_bytes,
@@ -1061,13 +966,87 @@ pub fn verify_and_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minisign::{KeyAlgorithm, KeyPair};
+    use std::slice::from_ref;
+
+    use crate::zsig::{SignatureEntry, Suite, ZsigDocument, derive_key_id, parse_zsig_bytes};
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zenith-arch-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Files to pack, in a directory that is removed again.
+    struct PackFixture {
+        dir: PathBuf,
+    }
+
+    impl PackFixture {
+        fn new(tag: &str) -> Self {
+            let dir = make_temp_dir(tag);
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            fs::write(dir.join("manifest.toml"), valid_manifest()).unwrap();
+            fs::write(dir.join("app.wasm"), b"wasm").unwrap();
+            fs::write(dir.join("assets/icon.png"), b"PNG").unwrap();
+            Self { dir }
+        }
+
+        fn pack(&self, name: &str, keys: &[SigningKey], expected: &[PublicKey]) -> Result<(PathBuf, PackSummary)> {
+            let bundle = self.dir.join(name);
+            let summary = pack_bundle(&PackInput {
+                manifest_path: &self.dir.join("manifest.toml"),
+                wasm_path: &self.dir.join("app.wasm"),
+                assets_dir: Some(&self.dir.join("assets")),
+                output_path: &bundle,
+                sign_keys: keys,
+                expected_pubkeys: expected,
+            })?;
+            Ok((bundle, summary))
+        }
+
+        /// The bundle that `pack` would write, plus the given entries.
+        fn raw(&self, name: &str, extra: &[(&str, &[u8])]) -> PathBuf {
+            let bundle = self.dir.join(name);
+            build_raw_bundle(&bundle, |b| {
+                append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
+                append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
+                append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
+                for (path, bytes) in extra {
+                    append_tar_bytes(b, path, bytes).unwrap();
+                }
+            });
+            bundle
+        }
+
+        /// A valid `.zsig` for these files.
+        fn zsig(&self, keys: &[SigningKey]) -> String {
+            let unsigned = self.raw("content.zenith", &[]);
+            let content = build_canonical_content_digest(&verify_bundle(&unsigned, &unsigned_ok()).unwrap().entries);
+            encode_zsig(&sign_bundle_transcript(keys, APP, "1.0.0", &content).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for PackFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const APP: &str = "com.example.pkgtest";
+
+    fn key(suite: Suite) -> SigningKey {
+        SigningKey::generate(suite).unwrap()
+    }
+
+    fn unsigned_ok() -> VerifyOptions {
+        VerifyOptions { allow_unsigned: true, ..Default::default() }
+    }
+
+    #[track_caller]
+    fn assert_err<T>(result: Result<T>, needle: &str) {
+        let msg = result.err().expect("must be rejected").to_string();
+        assert!(msg.contains(needle), "`{msg}` does not contain `{needle}`");
     }
 
     fn valid_manifest() -> &'static str {
@@ -1120,36 +1099,45 @@ icon = "assets/icon.png"
         fs::write(&wasm_path, b"\0asm\x01\x00\x00\x00dummy").unwrap();
         fs::write(assets.join("icon.png"), b"PNGDATA").unwrap();
 
-        let kp = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let keys = [key(Suite::Ed25519)];
         let signed_bundle = dir.join("signed.zenith");
         let summary = pack_bundle(&PackInput {
             manifest_path: &manifest_path,
             wasm_path: &wasm_path,
             assets_dir: Some(&assets),
             output_path: &signed_bundle,
-            sign_key: Some(&kp.sk),
-            pub_key: Some(&kp.pk),
+            sign_keys: &keys,
+            expected_pubkeys: from_ref(keys[0].public_key()),
         })
         .unwrap();
-        assert!(summary.publisher_fingerprint.is_some());
+        let signer = PinnedSigner { suite: "ed25519".into(), key_id: keys[0].public_key().key_id_hex() };
+        assert_eq!(summary.signers, from_ref(&signer));
+        assert_eq!(summary.file_count, 4);
 
         let extract_dir = dir.join("out_signed");
         fs::create_dir_all(&extract_dir).unwrap();
         let verified = verify_and_extract(&signed_bundle, &VerifyOptions::default(), &extract_dir).unwrap();
         assert_eq!(verified.manifest.app.id, "com.example.pkgtest");
-        assert!(verified.signature.is_some());
+        assert_eq!(verified.content_blake3, summary.content_blake3);
+        let sig = verified.signature.as_ref().unwrap();
+        assert_eq!(sig.source, SignatureSource::Embedded);
+        assert_eq!(sig.to_pinned_signers(), from_ref(&signer));
+        let files: Vec<_> = verified.entries.keys().map(String::as_str).collect();
+        assert_eq!(files, ["app.wasm", "app.zsig", "assets/icon.png", "manifest.toml"]);
         assert_eq!(fs::read(extract_dir.join("assets/icon.png")).unwrap(), b"PNGDATA");
 
-        // Wrong pinned key fails with KeyMismatch
-        let other_kp = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-        let err = verify_bundle(
-            &signed_bundle,
-            &VerifyOptions {
-                pinned_pubkey: Some(other_kp.pk.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
+        // The right pin passes, any other fails with KeyMismatch.
+        let pinned = |pin: &PinnedSigner| VerifyOptions {
+            allow_unsigned: true,
+            pinned_signers: vec![pin.clone()],
+            ..Default::default()
+        };
+        let other = PinnedSigner {
+            key_id: key(Suite::Ed25519).public_key().key_id_hex(),
+            ..signer.clone()
+        };
+        verify_bundle(&signed_bundle, &pinned(&signer)).unwrap();
+        let err = verify_bundle(&signed_bundle, &pinned(&other)).unwrap_err();
         assert!(matches!(err, PkgError::KeyMismatch { .. }));
 
         // Unsigned rejected by default, accepted with allow_unsigned
@@ -1159,13 +1147,17 @@ icon = "assets/icon.png"
             wasm_path: &wasm_path,
             assets_dir: Some(&assets),
             output_path: &unsigned_bundle,
-            sign_key: None,
-            pub_key: None,
+            sign_keys: &[],
+            expected_pubkeys: &[],
         })
         .unwrap();
         assert!(matches!(
             verify_bundle(&unsigned_bundle, &VerifyOptions::default()),
             Err(PkgError::Unsigned)
+        ));
+        assert!(matches!(
+            verify_bundle(&unsigned_bundle, &pinned(&signer)),
+            Err(PkgError::KeyMismatch { .. })
         ));
         let v_u = verify_bundle(
             &unsigned_bundle,
@@ -1191,35 +1183,32 @@ icon = "assets/icon.png"
         fs::write(&wasm_path, b"original-wasm").unwrap();
         fs::write(assets.join("icon.png"), b"PNG").unwrap();
 
-        let kp = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let bundle = dir.join("signed.zenith");
         pack_bundle(&PackInput {
             manifest_path: &manifest_path,
             wasm_path: &wasm_path,
             assets_dir: Some(&assets),
             output_path: &bundle,
-            sign_key: Some(&kp.sk),
-            pub_key: None,
+            sign_keys: &[key(Suite::Ed25519)],
+            expected_pubkeys: &[],
         })
         .unwrap();
 
-        // Extract app.minisig + publisher.pub, rebuild with tampered app.wasm
+        // Extract app.zsig, rebuild with tampered app.wasm
         let ext = dir.join("ext");
         fs::create_dir_all(&ext).unwrap();
         verify_and_extract(&bundle, &VerifyOptions::default(), &ext).unwrap();
-        let sig = fs::read(ext.join("app.minisig")).unwrap();
-        let pk = fs::read(ext.join("publisher.pub")).unwrap();
+        let sig = fs::read(ext.join("app.zsig")).unwrap();
 
         let tampered = dir.join("tampered.zenith");
         build_raw_bundle(&tampered, |b| {
             append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
             append_tar_bytes(b, "app.wasm", b"TAMPERED-wasm").unwrap();
             append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
-            append_tar_bytes(b, "app.minisig", &sig).unwrap();
-            append_tar_bytes(b, "publisher.pub", &pk).unwrap();
+            append_tar_bytes(b, "app.zsig", &sig).unwrap();
         });
 
-        assert!(verify_bundle(&tampered, &VerifyOptions::default()).is_err());
+        assert_err(verify_bundle(&tampered, &unsigned_ok()), "different bundle contents");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1318,40 +1307,189 @@ icon = "assets/icon.png"
     }
 
     #[test]
-    fn detached_signature_size_cap_enforced() {
-        let dir = make_temp_dir("dsig-cap");
-        let manifest_path = dir.join("manifest.toml");
-        let wasm_path = dir.join("app.wasm");
-        let assets = dir.join("assets");
-        fs::create_dir_all(&assets).unwrap();
-        fs::write(&manifest_path, valid_manifest()).unwrap();
-        fs::write(&wasm_path, b"wasm-bytes").unwrap();
-        fs::write(assets.join("icon.png"), b"PNG").unwrap();
+    fn detached_signature_must_be_a_small_regular_file() {
+        let f = PackFixture::new("dsig-file");
+        let (bundle, _) = f.pack("app.zenith", &[], &[]).unwrap();
+        let explicit = f.dir.join("other.zsig");
+        let auto = default_detached_sig_path(&bundle);
+        assert_eq!(auto, f.dir.join("app.zenith.zsig"));
+        let zsig = f.zsig(&[key(Suite::Ed25519)]);
+        let pad = |len: u64| format!("{zsig}#{}", "x".repeat(len as usize - zsig.len() - 1));
 
-        let bundle = dir.join("app.zenith");
-        pack_bundle(&PackInput {
-            manifest_path: &manifest_path,
-            wasm_path: &wasm_path,
-            assets_dir: Some(&assets),
-            output_path: &bundle,
-            sign_key: None,
-            pub_key: None,
-        })
-        .unwrap();
+        for path in [&explicit, &auto] {
+            let opts = VerifyOptions {
+                detached_sig_path: (path == &explicit).then(|| explicit.clone()),
+                ..unsigned_ok()
+            };
+            fs::write(path, pad(MAX_ZSIG_FILE_BYTES)).unwrap();
+            let sig = verify_bundle(&bundle, &opts).unwrap().signature.unwrap();
+            assert_eq!(sig.source, SignatureSource::Detached);
+            fs::write(path, pad(MAX_ZSIG_FILE_BYTES + 1)).unwrap();
+            assert!(matches!(verify_bundle(&bundle, &opts), Err(PkgError::LimitExceeded(_))));
+            fs::remove_file(path).unwrap();
 
-        let big_sig = dir.join("big.minisig");
-        fs::write(&big_sig, vec![b'A'; (MAX_SIG_BYTES + 1) as usize]).unwrap();
-        let err = verify_bundle(
-            &bundle,
-            &VerifyOptions {
-                detached_sig_path: Some(big_sig),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, PkgError::LimitExceeded(_)));
+            #[cfg(unix)]
+            {
+                // Even one that leads to a valid signature, or nowhere.
+                let target = f.dir.join("target");
+                for contents in [Some(&zsig), None] {
+                    if let Some(contents) = contents {
+                        fs::write(&target, contents).unwrap();
+                    }
+                    std::os::unix::fs::symlink(&target, path).unwrap();
+                    assert_err(verify_bundle(&bundle, &opts), "cannot read detached signature");
+                    fs::remove_file(path).unwrap();
+                    let _ = fs::remove_file(&target);
+                }
+            }
+            fs::create_dir(path).unwrap();
+            assert_err(verify_bundle(&bundle, &opts), "cannot read detached signature");
+            fs::remove_dir(path).unwrap();
+        }
 
-        let _ = fs::remove_dir_all(&dir);
+        // One that was asked for must exist.
+        let opts = VerifyOptions { detached_sig_path: Some(explicit), ..unsigned_ok() };
+        assert_err(verify_bundle(&bundle, &opts), "cannot read detached signature");
+    }
+
+    #[test]
+    fn retired_signature_entries_are_rejected() {
+        let f = PackFixture::new("retired");
+        let zsig = f.zsig(&[key(Suite::Ed25519)]);
+        for name in ["app.minisig", "publisher.pub", "publisher.zpub"] {
+            for signed in [false, true] {
+                let mut extra: Vec<(&str, &[u8])> = vec![(name, b"x")];
+                if signed {
+                    extra.push(("app.zsig", zsig.as_bytes()));
+                }
+                let bundle = f.raw("retired.zenith", &extra);
+                assert_err(verify_bundle(&bundle, &unsigned_ok()), &format!("unexpected entry `{name}`"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_signature_is_never_treated_as_unsigned() {
+        let f = PackFixture::new("bad-sig");
+        let valid = f.zsig(&[key(Suite::Ed25519)]);
+        verify_bundle(&f.raw("ok.zenith", &[("app.zsig", valid.as_bytes())]), &unsigned_ok()).unwrap();
+
+        let doc = parse_zsig_bytes(valid.as_bytes()).unwrap();
+        let encode = |change: &dyn Fn(&mut ZsigDocument)| {
+            let mut doc = doc.clone();
+            change(&mut doc);
+            encode_zsig(&doc).unwrap()
+        };
+        let corrupted = encode(&|doc| doc.signatures[0].sig[5] ^= 1);
+        let other_app = encode(&|doc| doc.app_id = "com.example.other".into());
+        let unknown_only = encode(&|doc| {
+            let pubkey = vec![7; 1952];
+            let suite = "ml-dsa-65".to_string();
+            let key_id = derive_key_id(&suite, &pubkey);
+            doc.signatures = vec![SignatureEntry { suite, key_id, pubkey, sig: vec![9; 3309] }];
+        });
+        let v2 = valid.replacen("zenith-zsig-v1", "zenith-zsig-v2", 1);
+        for (zsig, why) in [
+            ("", "missing `format`"),
+            ("garbage", "invalid signature file"),
+            (&corrupted, "verification failed"),
+            (&other_app, "is for app"),
+            (&unknown_only, "no supported signature suite"),
+            (&v2, "unsupported format version `zenith-zsig-v2`"),
+        ] {
+            let embedded = f.raw("embedded.zenith", &[("app.zsig", zsig.as_bytes())]);
+            assert_err(verify_bundle(&embedded, &unsigned_ok()), why);
+
+            let detached = f.raw("detached.zenith", &[]);
+            fs::write(default_detached_sig_path(&detached), zsig).unwrap();
+            assert_err(verify_bundle(&detached, &unsigned_ok()), why);
+        }
+
+        let big = vec![b'#'; MAX_ZSIG_FILE_BYTES as usize + 1];
+        let bundle = f.raw("big.zenith", &[("app.zsig", &big)]);
+        assert!(matches!(verify_bundle(&bundle, &unsigned_ok()), Err(PkgError::LimitExceeded(_))));
+    }
+
+    #[test]
+    fn explicit_pubkeys_must_have_signed() {
+        let f = PackFixture::new("explicit");
+        let keys = [key(Suite::Ed25519), key(Suite::TestSuite2)];
+        let [pk1, pk2] = keys.each_ref().map(|k| k.public_key().clone());
+        let opts = |allow_unsigned, keys: &[&PublicKey]| VerifyOptions {
+            allow_unsigned,
+            explicit_pubkeys: keys.iter().copied().cloned().collect(),
+            ..Default::default()
+        };
+
+        let (unsigned, _) = f.pack("unsigned.zenith", &[], &[]).unwrap();
+        for allow_unsigned in [false, true] {
+            assert_err(verify_bundle(&unsigned, &opts(allow_unsigned, &[&pk1])), "bundle is unsigned");
+        }
+
+        let (dual, _) = f.pack("dual.zenith", &keys, &[]).unwrap();
+        for good in [&[&pk1][..], &[&pk2], &[&pk2, &pk1]] {
+            verify_bundle(&dual, &opts(false, good)).unwrap();
+        }
+        let (single, _) = f.pack("single.zenith", &keys[..1], &[]).unwrap();
+        let other = key(Suite::Ed25519).public_key().clone();
+        for (bundle, bad) in [(&single, &[&pk1, &pk2][..]), (&single, &[&other]), (&dual, &[&pk2, &other])] {
+            let result = verify_bundle(bundle, &opts(true, bad));
+            assert!(matches!(result, Err(PkgError::KeyMismatch { .. })));
+        }
+    }
+
+    #[test]
+    fn embedded_and_detached_signatures_must_agree() {
+        let f = PackFixture::new("agree");
+        let keys = [key(Suite::Ed25519), key(Suite::TestSuite2)];
+        let dual = f.zsig(&keys);
+        // Valid on its own.
+        let single = f.zsig(&keys[..1]);
+
+        let bundle = f.raw("app.zenith", &[("app.zsig", dual.as_bytes())]);
+        let detached = default_detached_sig_path(&bundle);
+        // The same document in another layout.
+        for same in [dual.clone(), format!("# comment\n{dual}")] {
+            fs::write(&detached, same).unwrap();
+            let sig = verify_bundle(&bundle, &VerifyOptions::default()).unwrap().signature.unwrap();
+            assert_eq!(sig.source, SignatureSource::Embedded);
+            assert_eq!(sig.to_pinned_signers().len(), 2);
+        }
+        fs::write(&detached, &single).unwrap();
+        assert_err(verify_bundle(&bundle, &unsigned_ok()), "disagree");
+        fs::write(&detached, "garbage").unwrap();
+        assert_err(verify_bundle(&bundle, &unsigned_ok()), "invalid signature file");
+    }
+
+    #[test]
+    fn expected_pubkeys_match_signing_keys_in_any_order() {
+        let f = PackFixture::new("expected");
+        let keys = [key(Suite::Ed25519), key(Suite::TestSuite2)];
+        let [pk1, pk2] = keys.each_ref().map(|k| k.public_key().clone());
+        for expected in [&[][..], from_ref(&pk1), from_ref(&pk2), &[pk2.clone(), pk1.clone()]] {
+            let (bundle, summary) = f.pack("app.zenith", &keys, expected).unwrap();
+            let signers: Vec<_> = summary.signers.iter().map(|s| (&*s.suite, s.key_id.clone())).collect();
+            assert_eq!(signers, [("ed25519", pk1.key_id_hex()), ("test-suite-2", pk2.key_id_hex())]);
+            let sig = verify_bundle(&bundle, &VerifyOptions::default()).unwrap().signature.unwrap();
+            assert_eq!(sig.to_pinned_signers(), summary.signers);
+        }
+
+        let other = key(Suite::Ed25519).public_key().clone();
+        // The same key bytes under another suite are another key.
+        let relabelled = PublicKey::new("test-suite-2", pk1.as_bytes()).unwrap();
+        let bundle = f.dir.join("refused.zenith");
+        for (sign_keys, expected, why) in [
+            (&keys[..0], &[pk1.clone()][..], "requires --sign-key"),
+            (&keys, &[pk1.clone(), pk1.clone()], "more than one --pub-key of suite `ed25519`"),
+            (&keys, &[pk2.clone(), other], "does not match any --sign-key"),
+            (&keys, &[relabelled], "does not match any --sign-key"),
+            (&keys[..1], &[pk1, pk2], "does not match any --sign-key"),
+        ] {
+            assert_err(f.pack("refused.zenith", sign_keys, expected), why);
+        }
+        let same_suite = [key(Suite::Ed25519), key(Suite::Ed25519)];
+        assert_err(f.pack("refused.zenith", &same_suite, &[]), "duplicate signature suite");
+        assert!(!bundle.exists());
     }
 
     #[test]
@@ -1475,8 +1613,8 @@ icon = "assets/icon.png"
                 wasm_path: &wasm_path,
                 assets_dir: Some(&assets),
                 output_path: &dir.join("packed.zenith"),
-                sign_key: None,
-                pub_key: None,
+                sign_keys: &[],
+                expected_pubkeys: &[],
             });
             assert_eq!(packed.is_ok(), ok, "pack {cmd}");
 
@@ -1535,8 +1673,8 @@ icon = "assets/icon.png"
                 wasm_path: &wasm_path,
                 assets_dir: Some(&assets),
                 output_path: &bundle,
-                sign_key: None,
-                pub_key: None,
+                sign_keys: &[],
+                expected_pubkeys: &[],
             });
             if collides {
                 assert!(matches!(packed, Err(PkgError::InvalidArchive(_))), "{tag}");

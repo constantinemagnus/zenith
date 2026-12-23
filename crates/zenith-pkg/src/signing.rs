@@ -1,213 +1,128 @@
-use std::io::Cursor;
+//! File I/O and passphrase prompts for the keys defined in [`crate::zsig`].
+
+use std::io::{self, Read};
 use std::path::Path;
 
-use minisign::{KeyAlgorithm, KeyPair, PublicKey, PublicKeyBox, SecretKey, SecretKeyBox, SignatureBox};
+pub use zeroize::Zeroizing;
 
+use crate::cwasm_meta::open_regular_nofollow_read;
 use crate::paths::{write_file_atomic, write_file_new};
+pub use crate::zsig::{PublicKey, SigningKey, Suite};
+use crate::zsig::{
+    MAX_ZKEY_FILE_BYTES, MAX_ZPUB_FILE_BYTES, encode_zkey_encrypted, encode_zkey_unencrypted,
+    encode_zpub, parse_zkey_bytes, parse_zpub_bytes,
+};
 use crate::{PkgError, Result};
 
-const UNTRUSTED_COMMENT: &str = "zenith package signature";
-
-/// Generate an Ed25519 minisign keypair and write the secret and public key boxes to disk.
-/// Returns the deterministic publisher fingerprint (BLAKE3 hex of canonical public key bytes).
+/// Generate a key pair and write it as `.zkey` and `.zpub`. Without a passphrase, or with an
+/// empty one, the secret key is stored unencrypted.
 pub fn generate_keypair_files(
     secret_path: &Path,
     pub_path: &Path,
-    password: Option<String>,
+    suite: Suite,
+    password: Option<&Zeroizing<String>>,
     force: bool,
-) -> Result<String> {
+) -> Result<PublicKey> {
     if !force {
-        if secret_path.symlink_metadata().is_ok() {
-            return Err(PkgError::Signing(format!(
-                "secret key `{}` already exists (pass --force to overwrite)",
-                secret_path.display()
-            )));
-        }
-        if pub_path.symlink_metadata().is_ok() {
-            return Err(PkgError::Signing(format!(
-                "public key `{}` already exists (pass --force to overwrite)",
-                pub_path.display()
-            )));
+        for (what, path) in [("secret", secret_path), ("public", pub_path)] {
+            if path.symlink_metadata().is_ok() {
+                return Err(PkgError::Signing(format!(
+                    "{what} key `{}` already exists (pass --force to overwrite)",
+                    path.display()
+                )));
+            }
         }
     }
 
-    let kp = match password {
-        Some(pw) if !pw.is_empty() => {
-            KeyPair::generate_encrypted_keypair(KeyAlgorithm::Ed25519, Some(pw))
-        }
-        _ => KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519),
-    }
-    .map_err(|e| PkgError::Signing(format!("keygen failed: {e}")))?;
-
-    let sk_box = kp
-        .sk
-        .to_box(Some("zenith publisher secret key"))
-        .map_err(|e| PkgError::Signing(format!("failed to serialize secret key: {e}")))?;
-    let pk_box = kp
-        .pk
-        .to_box()
-        .map_err(|e| PkgError::Signing(format!("failed to serialize public key: {e}")))?;
-
-    let sk_str = sk_box.into_string();
-    let pk_str = pk_box.into_string();
+    let sk = SigningKey::generate(suite)?;
+    let zkey = match password {
+        Some(pw) if !pw.is_empty() => Zeroizing::new(encode_zkey_encrypted(&sk, pw.as_str())?),
+        _ => encode_zkey_unencrypted(&sk),
+    };
+    let zpub = encode_zpub(sk.public_key());
 
     if force {
-        write_file_atomic(secret_path, sk_str.as_bytes(), Some(0o600))?;
-        write_file_atomic(pub_path, pk_str.as_bytes(), Some(0o644))?;
+        write_file_atomic(secret_path, zkey.as_bytes(), Some(0o600))?;
+        write_file_atomic(pub_path, zpub.as_bytes(), Some(0o644))?;
     } else {
-        write_file_new(secret_path, sk_str.as_bytes(), Some(0o600))?;
-        if let Err(e) = write_file_new(pub_path, pk_str.as_bytes(), Some(0o644)) {
+        write_file_new(secret_path, zkey.as_bytes(), Some(0o600))?;
+        if let Err(e) = write_file_new(pub_path, zpub.as_bytes(), Some(0o644)) {
             let _ = std::fs::remove_file(secret_path);
             return Err(e);
         }
     }
 
-    Ok(publisher_fingerprint(&kp.pk))
+    Ok(sk.public_key().clone())
 }
 
-pub fn load_secret_key(path: &Path, password: Option<String>) -> Result<SecretKey> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        PkgError::Signing(format!("failed to read secret key `{}`: {e}", path.display()))
-    })?;
-    let sk_box = SecretKeyBox::from_string(&raw).map_err(|e| {
-        PkgError::Signing(format!("invalid secret key `{}`: {e}", path.display()))
-    })?;
-
-    let sk = match password {
-        None => SecretKey::from_unencrypted_box(sk_box).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("might be encrypted") {
-                PkgError::EncryptedKey
-            } else {
-                PkgError::Signing(format!("failed to load secret key `{}`: {msg}", path.display()))
-            }
-        })?,
-        Some(pw) => SecretKey::from_box(sk_box, Some(pw)).map_err(|e| {
-            PkgError::Signing(format!("failed to decrypt secret key `{}`: {e}", path.display()))
-        })?,
-    };
-
-    if sk.algorithm() != KeyAlgorithm::Ed25519 {
-        return Err(PkgError::Signing(format!(
-            "unsupported key algorithm `{}` (expected Ed25519)",
-            sk.algorithm()
-        )));
-    }
-    Ok(sk)
+/// Load a `.zkey`. Without a passphrase, an encrypted one is [`PkgError::EncryptedKey`], so
+/// callers can find out whether to prompt.
+pub fn load_secret_key(path: &Path, password: Option<&Zeroizing<String>>) -> Result<SigningKey> {
+    let bytes = read_small_file(path, "secret key", MAX_ZKEY_FILE_BYTES)?;
+    parse_zkey_bytes(&bytes, password.map(|p| p.as_str())).map_err(|e| in_file(path, e))
 }
 
 pub fn load_public_key_file(path: &Path) -> Result<PublicKey> {
-    let pk = PublicKey::from_file(path)
-        .map_err(|e| PkgError::Signing(format!("failed to load public key `{}`: {e}", path.display())))?;
-    ensure_ed25519_pk(&pk)?;
-    Ok(pk)
+    let bytes = read_small_file(path, "public key", MAX_ZPUB_FILE_BYTES)?;
+    parse_zpub_bytes(&bytes).map_err(|e| in_file(path, e))
 }
 
-pub fn load_public_key_str(s: &str) -> Result<PublicKey> {
-    let pk_box = PublicKeyBox::from_string(s)
-        .map_err(|e| PkgError::Signing(format!("invalid public key: {e}")))?;
-    let pk = pk_box
-        .into_public_key()
-        .map_err(|e| PkgError::Signing(format!("invalid public key: {e}")))?;
-    ensure_ed25519_pk(&pk)?;
-    Ok(pk)
+/// Say which of several key files is bad.
+fn in_file(path: &Path, e: PkgError) -> PkgError {
+    match e {
+        PkgError::Signing(msg) => PkgError::Signing(format!("`{}`: {msg}", path.display())),
+        other => other,
+    }
 }
 
-pub fn public_key_box_string(pk: &PublicKey) -> Result<String> {
-    Ok(pk
-        .to_box()
-        .map_err(|e| PkgError::Signing(format!("failed to encode public key: {e}")))?
-        .into_string())
-}
-
-pub fn ensure_ed25519_pk(pk: &PublicKey) -> Result<()> {
-    if pk.algorithm() != KeyAlgorithm::Ed25519 {
-        return Err(PkgError::Signing(format!(
-            "unsupported public key algorithm `{}` (expected Ed25519)",
-            pk.algorithm()
+/// Read a regular file of at most `max` bytes without following a link at `path`. The bytes
+/// are wiped on drop.
+pub(crate) fn read_small_file(path: &Path, what: &str, max: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let failed = |why: &dyn std::fmt::Display| {
+        PkgError::Signing(format!("cannot read {what} `{}`: {why}", path.display()))
+    };
+    let file = open_regular_nofollow_read(path).map_err(|e| match e {
+        PkgError::Io(e) => failed(&e),
+        PkgError::MetaVerify(_) => failed(&"not a regular file"),
+        other => other,
+    })?;
+    // Room for everything up front: a growing buffer would leave unwiped copies behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(max as usize + 1));
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| failed(&e))?;
+    if bytes.len() as u64 > max {
+        return Err(PkgError::LimitExceeded(format!(
+            "{what} `{}` exceeds {max} bytes",
+            path.display()
         )));
     }
-    Ok(())
+    Ok(bytes)
 }
 
-/// Deterministic publisher key fingerprint: lowercase BLAKE3 hex of canonical `PublicKey::to_bytes()`.
-pub fn publisher_fingerprint(pk: &PublicKey) -> String {
-    blake3::hash(&pk.to_bytes()).to_hex().to_string()
+/// Read one line without its line ending. It is trimmed in place, because a trimmed copy
+/// would leave the original unwiped.
+fn read_passphrase_line(stdin: &io::Stdin) -> io::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    stdin.read_line(&mut line)?;
+    trim_line_ending(&mut line);
+    Ok(line)
 }
 
-pub fn trusted_comment(app_id: &str, version: &str, content_blake3: &str) -> String {
-    format!("zenith-pkg-v1 app_id={app_id} version={version} blake3={content_blake3}")
-}
-
-pub fn sign_content_digest(
-    sk: &SecretKey,
-    pk: Option<&PublicKey>,
-    content_digest: &[u8],
-    app_id: &str,
-    version: &str,
-    content_blake3: &str,
-) -> Result<SignatureBox> {
-    if sk.algorithm() != KeyAlgorithm::Ed25519 {
-        return Err(PkgError::Signing(format!(
-            "unsupported secret key algorithm `{}` (expected Ed25519)",
-            sk.algorithm()
-        )));
+fn trim_line_ending(line: &mut String) {
+    while line.ends_with(['\r', '\n']) {
+        line.pop();
     }
-    let comment = trusted_comment(app_id, version, content_blake3);
-    minisign::sign(
-        pk,
-        sk,
-        Cursor::new(content_digest),
-        Some(&comment),
-        Some(UNTRUSTED_COMMENT),
-    )
-    .map_err(|e| PkgError::Signing(format!("signing failed: {e}")))
-}
-
-pub fn verify_content_digest(
-    pk: &PublicKey,
-    sig_box: &SignatureBox,
-    content_digest: &[u8],
-    expected_app_id: &str,
-    expected_version: &str,
-    expected_content_blake3: &str,
-) -> Result<String> {
-    ensure_ed25519_pk(pk)?;
-    if sig_box.algorithm() != KeyAlgorithm::Ed25519 {
-        return Err(PkgError::Signing(format!(
-            "unsupported signature algorithm `{}` (expected Ed25519)",
-            sig_box.algorithm()
-        )));
-    }
-
-    minisign::verify(pk, sig_box, Cursor::new(content_digest), true, false, false)
-        .map_err(|e| PkgError::Signing(format!("signature verification failed: {e}")))?;
-
-    let actual_comment = sig_box
-        .trusted_comment()
-        .map_err(|e| PkgError::Signing(format!("missing trusted comment: {e}")))?;
-    let expected_comment = trusted_comment(expected_app_id, expected_version, expected_content_blake3);
-    if actual_comment != expected_comment {
-        return Err(PkgError::Signing(format!(
-            "trusted comment mismatch: expected `{expected_comment}`, got `{actual_comment}`"
-        )));
-    }
-
-    Ok(actual_comment)
 }
 
 /// Read a password from stdin, disabling terminal echo when stdin is a TTY/console.
-pub fn prompt_password(prompt: &str) -> Result<String> {
-    use std::io::{self, BufRead, IsTerminal, Write};
+pub fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
+    use std::io::{IsTerminal, Write};
 
     eprint!("{prompt}");
     let _ = io::stderr().flush();
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        let mut line = String::new();
-        stdin.lock().read_line(&mut line)?;
-        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+        return Ok(read_passphrase_line(&stdin)?);
     }
 
     #[cfg(unix)]
@@ -218,10 +133,9 @@ pub fn prompt_password(prompt: &str) -> Result<String> {
         // SAFETY: `fd` is stdin and `orig` is a valid pointer to termios storage.
         let got = unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) };
         if got != 0 {
-            let mut line = String::new();
-            stdin.lock().read_line(&mut line)?;
+            let line = read_passphrase_line(&stdin)?;
             eprintln!();
-            return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+            return Ok(line);
         }
         // SAFETY: initialized by successful `tcgetattr` above.
         let orig = unsafe { orig.assume_init() };
@@ -229,13 +143,11 @@ pub fn prompt_password(prompt: &str) -> Result<String> {
         noecho.c_lflag &= !libc::ECHO;
         // SAFETY: valid fd and initialized termios struct.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) };
-        let mut line = String::new();
-        let res = stdin.lock().read_line(&mut line);
+        let line = read_passphrase_line(&stdin);
         // SAFETY: restore original terminal attributes unconditionally.
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
         eprintln!();
-        res?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        Ok(line?)
     }
     #[cfg(windows)]
     {
@@ -284,81 +196,123 @@ pub fn prompt_password(prompt: &str) -> Result<String> {
             }
         };
 
-        let mut line = String::new();
-        let res = stdin.lock().read_line(&mut line);
+        let line = read_passphrase_line(&stdin);
         drop(guard);
-        eprintln!();
-        res?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        // Only a console without echo swallowed the user's own line break.
+        if console.is_some() {
+            eprintln!();
+        }
+        Ok(line?)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let mut line = String::new();
-        stdin.lock().read_line(&mut line)?;
+        let line = read_passphrase_line(&stdin)?;
         eprintln!();
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+        Ok(line)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
 
-    #[test]
-    fn ed25519_sign_and_verify() {
-        let kp = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-        let digest = b"zenith-pkg-v1\nmanifest.toml\x0010\0abcd\n";
-        let hash = blake3::hash(digest).to_hex().to_string();
-
-        let sig = sign_content_digest(&kp.sk, Some(&kp.pk), digest, "com.example.a", "1.0.0", &hash).unwrap();
-        let comment = verify_content_digest(&kp.pk, &sig, digest, "com.example.a", "1.0.0", &hash).unwrap();
-        assert!(comment.contains("app_id=com.example.a"));
-
-        // Tampered digest rejected
-        assert!(verify_content_digest(&kp.pk, &sig, b"tampered", "com.example.a", "1.0.0", &hash).is_err());
-        // App ID mismatch rejected
-        assert!(verify_content_digest(&kp.pk, &sig, digest, "com.example.b", "1.0.0", &hash).is_err());
-        // Version mismatch rejected
-        assert!(verify_content_digest(&kp.pk, &sig, digest, "com.example.a", "2.0.0", &hash).is_err());
-
-        // Different key rejected
-        let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-        assert!(verify_content_digest(&other.pk, &sig, digest, "com.example.a", "1.0.0", &hash).is_err());
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zenith-sign-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
     fn keypair_files_unencrypted_and_encrypted_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("zenith-sign-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = make_temp_dir("roundtrip");
+        let password = |p: &str| Zeroizing::new(p.to_string());
+        let paths = |name: &str| (dir.join(format!("{name}.zkey")), dir.join(format!("{name}.zpub")));
+        let generate = |name: &str, pw: Option<&Zeroizing<String>>, force| {
+            let (sk, pk) = paths(name);
+            generate_keypair_files(&sk, &pk, Suite::Ed25519, pw, force)
+        };
 
-        let sk_u = dir.join("unenc.key");
-        let pk_u = dir.join("unenc.pub");
-        let fp_u = generate_keypair_files(&sk_u, &pk_u, None, false).unwrap();
-        assert!(generate_keypair_files(&sk_u, &pk_u, None, false).is_err());
+        // An empty passphrase means none.
+        for (name, pw) in [("none", None), ("empty", Some(password("")))] {
+            let public = generate(name, pw.as_ref(), false).unwrap();
+            let (sk, pk) = paths(name);
+            assert_eq!(load_public_key_file(&pk).unwrap(), public);
+            assert_eq!(load_secret_key(&sk, None).unwrap().public_key(), &public);
+        }
 
-        let loaded_sk = load_secret_key(&sk_u, None).unwrap();
-        let loaded_pk = load_public_key_file(&pk_u).unwrap();
-        assert_eq!(publisher_fingerprint(&loaded_pk), fp_u);
-        assert_eq!(
-            publisher_fingerprint(&PublicKey::from_secret_key(&loaded_sk).unwrap()),
-            fp_u
-        );
+        let public = generate("enc", Some(&password("hunter2")), false).unwrap();
+        let (sk, pk) = paths("enc");
+        assert_eq!(load_public_key_file(&pk).unwrap(), public);
+        assert!(matches!(load_secret_key(&sk, None), Err(PkgError::EncryptedKey)));
+        let loaded = load_secret_key(&sk, Some(&password("hunter2"))).unwrap();
+        assert_eq!(loaded.public_key(), &public);
 
-        let sk_e = dir.join("enc.key");
-        let pk_e = dir.join("enc.pub");
-        let fp_e = generate_keypair_files(&sk_e, &pk_e, Some("hunter2".into()), false).unwrap();
-        assert!(matches!(
-            load_secret_key(&sk_e, None),
-            Err(PkgError::EncryptedKey)
-        ));
-        assert!(load_secret_key(&sk_e, Some("wrong".into())).is_err());
-        let loaded_sk_e = load_secret_key(&sk_e, Some("hunter2".into())).unwrap();
-        assert_eq!(
-            publisher_fingerprint(&PublicKey::from_secret_key(&loaded_sk_e).unwrap()),
-            fp_e
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&sk).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Either existing file is enough to refuse, and nothing changes.
+        let before = fs::read(&pk).unwrap();
+        assert!(generate("enc", None, false).is_err());
+        assert!(matches!(load_secret_key(&sk, None), Err(PkgError::EncryptedKey)));
+        fs::remove_file(&sk).unwrap();
+        assert!(generate("enc", None, false).is_err());
+        assert!(!sk.exists());
+        assert_eq!(fs::read(&pk).unwrap(), before);
+
+        let replaced = generate("enc", None, true).unwrap();
+        assert_ne!(replaced, public);
+        assert_eq!(load_secret_key(&sk, None).unwrap().public_key(), &replaced);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn key_files_must_be_small_regular_files() {
+        let dir = make_temp_dir("files");
+        let big = dir.join("big");
+        fs::write(&big, vec![b'#'; MAX_ZKEY_FILE_BYTES as usize + 1]).unwrap();
+        assert!(matches!(load_secret_key(&big, None), Err(PkgError::LimitExceeded(_))));
+        fs::write(&big, vec![b'#'; MAX_ZPUB_FILE_BYTES as usize + 1]).unwrap();
+        assert!(matches!(load_public_key_file(&big), Err(PkgError::LimitExceeded(_))));
+
+        // Errors name the file, because several can be given.
+        fs::write(&big, "garbage").unwrap();
+        let name = big.display().to_string();
+        assert!(load_secret_key(&big, None).unwrap_err().to_string().contains(&name));
+        assert!(load_public_key_file(&big).unwrap_err().to_string().contains(&name));
+
+        // Exactly at the limit, and the buffer never grew.
+        fs::write(&big, vec![b'#'; MAX_ZKEY_FILE_BYTES as usize]).unwrap();
+        let bytes = read_small_file(&big, "file", MAX_ZKEY_FILE_BYTES).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_ZKEY_FILE_BYTES);
+        assert_eq!(bytes.capacity() as u64, MAX_ZKEY_FILE_BYTES + 1);
+
+        #[cfg(unix)]
+        {
+            let (sk, pk) = (dir.join("a.zkey"), dir.join("a.zpub"));
+            generate_keypair_files(&sk, &pk, Suite::Ed25519, None, false).unwrap();
+            let (sk_link, pk_link) = (dir.join("sk-link"), dir.join("pk-link"));
+            std::os::unix::fs::symlink(&sk, &sk_link).unwrap();
+            std::os::unix::fs::symlink(&pk, &pk_link).unwrap();
+            assert!(matches!(load_secret_key(&sk_link, None), Err(PkgError::Signing(_))));
+            assert!(matches!(load_public_key_file(&pk_link), Err(PkgError::Signing(_))));
+            assert!(matches!(load_secret_key(&dir, None), Err(PkgError::Signing(_))));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_line_ending_is_trimmed_from_a_passphrase() {
+        for (line, want) in [(" pw \r\n", " pw "), ("pw\n", "pw"), ("pw", "pw"), ("\n", "")] {
+            let mut line = line.to_string();
+            trim_line_ending(&mut line);
+            assert_eq!(line, want);
+        }
     }
 }

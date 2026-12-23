@@ -393,4 +393,4 @@ signtool sign /fd SHA256 /tr <timestamp-url> /td SHA256 zenith-host.exe zenith.e
   plan for. Keep the publisher identity stable, because reputation belongs to it.
 - `.cmd` files and shortcuts cannot carry an Authenticode signature. They are created locally without a
   mark of the web, so SmartScreen should not check them.
-- `.zenith` bundles are signed with minisign, which Windows does not evaluate.
+- `.zenith` bundles are signed in Zenith's own `.zsig` format, which Windows does not evaluate.

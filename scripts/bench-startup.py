@@ -252,7 +252,7 @@ class Bench:
         if a.keyring == "private":
             self.start_private_keyring()
         zenith = self.bin / "zenith"
-        key, pub = self.work / "bench.key", self.work / "bench.pub"
+        key, pub = self.work / "bench.zkey", self.work / "bench.zpub"
         bundle = self.work / "candela.zenith"
         sh([zenith, "keygen", "--no-password", "--force", "--secret", key, "--pub", pub], env=self.env)
         self.pack_log = sh(

@@ -1,4 +1,4 @@
-//! Shared `.zenith` packaging, manifest schema v1, minisign signing/TOFU,
+//! Shared `.zenith` packaging, manifest schema v1, `.zsig` signing/TOFU,
 //! hardened `.tar.zst` archive handling, XDG path layout, `.cwasm.meta` v2
 //! HMAC authentication, and OS desktop integration.
 
@@ -26,6 +26,8 @@ pub enum PkgError {
     EncryptedKey,
     Unsigned,
     KeyMismatch { expected: String, got: String },
+    /// An app state or transaction journal that still pins a minisign key.
+    LegacyMinisignState(String),
     MetaVerify(String),
     Keystore(zenith_keystore::KeystoreError),
     UnsupportedPlatform(String),
@@ -47,8 +49,9 @@ impl fmt::Display for PkgError {
             PkgError::Unsigned => write!(f, "package is unsigned (pass --unsigned to allow)"),
             PkgError::KeyMismatch { expected, got } => write!(
                 f,
-                "publisher key mismatch: expected fingerprint {expected}, got {got}"
+                "publisher key mismatch: expected {expected}, got {got}"
             ),
+            PkgError::LegacyMinisignState(msg) => write!(f, "unsupported minisign signer: {msg}"),
             PkgError::MetaVerify(msg) => write!(f, "cwasm metadata verification failed: {msg}"),
             PkgError::Keystore(e) => write!(f, "{e}"),
             PkgError::GlueRollbackFailed { cause, rollback_errors } => write!(
