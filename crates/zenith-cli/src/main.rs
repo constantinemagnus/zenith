@@ -446,8 +446,12 @@ fn query_target_key(zenith_compile_bin: &Path) -> CliResult<BTreeMap<String, Str
 
 fn read_regular_bounded(path: &Path, limit: u64) -> CliResult<Vec<u8>> {
     let file = open_regular_nofollow_read(path)?;
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf)?;
+    let cap = file
+        .metadata()
+        .map(|m| usize::try_from(m.len().min(limit).saturating_add(1)).unwrap_or(0))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         return Err(PkgError::LimitExceeded(format!(
             "file `{}` exceeds limit of {limit} bytes",

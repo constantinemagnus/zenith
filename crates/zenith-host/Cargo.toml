@@ -16,7 +16,7 @@ wasmtime = { version = "=51.0.2", default-features = false, features = [
     "async",
     "pooling-allocator",
 ] }
-wasmtime-wasi = { version = "=51.0.2", features = ["p3"] }
+wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p3"] }
 wgpu-types = "30.0"
 winit = "0.30.13"
 raw-window-handle = "0.6"

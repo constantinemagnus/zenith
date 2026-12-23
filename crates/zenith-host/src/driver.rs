@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use wasmtime::{Result, bail};
+use wasmtime::component::Component;
+use wasmtime::{Engine, Result, bail};
 use wasmtime_wasi::WasiCtx;
 use winit::window::Window;
 
@@ -155,17 +156,24 @@ pub struct Session {
     // notifier) must go before the poll thread is joined.
     pub runner: Runner,
     pub services: Arc<Services>,
+    pub profile: HostProfile,
     pub redraw_flag: Arc<std::sync::atomic::AtomicBool>,
     _poll_thread: PollThread,
 }
 
-/// Engine + store + instance, wired to `gpu` and (optionally) a real window.
-pub fn start_session(
-    opts: &Opts,
-    signal: Arc<WakeSignal>,
-    window: Option<Arc<Window>>,
-    gpu: &Gpu,
-) -> Result<Session> {
+/// Authenticated Wasmtime [`Engine`] and deserialized [`Component`], ready for
+/// [`start_session_with`]. Independent of any window or GPU, so the windowed
+/// driver builds this on a background thread while creating the window and
+/// initializing wgpu.
+pub struct LoadedComponent {
+    pub engine: Engine,
+    pub component: Component,
+}
+
+/// Authenticate `.cwasm.meta` (unless debug `--skip-meta-check`), create the
+/// shared Wasmtime [`Engine`], and deserialize the `.cwasm` component from the
+/// authenticated in-memory snapshot.
+pub fn load_component(opts: &Opts) -> Result<LoadedComponent> {
     startup::mark(Phase::LoadStart);
     // Verify `.cwasm.meta` v2 and snapshot `.cwasm` bytes BEFORE creating the Engine
     // so `debug_symbols` matches the artifact and deserialization has zero TOCTOU.
@@ -181,6 +189,91 @@ pub fn start_session(
     )?;
     startup::mark(Phase::MetaVerified);
     let debug_symbols = verified.as_ref().is_some_and(|a| a.meta.debug_symbols);
+
+    // The single shared engine: UI store, worker stores, and every cancel token.
+    let engine = build_engine_with(EngineOpts {
+        debug_symbols,
+        worker_hard_cap_bytes: opts.worker_hard_cap_bytes(),
+    })?;
+    startup::mark(Phase::EngineBuilt);
+    let component = match &verified {
+        Some(artifact) => crate::meta::deserialize_verified(&engine, artifact, &opts.cwasm)?,
+        #[cfg(debug_assertions)]
+        None => crate::meta::load_unverified_test_only(&engine, &opts.cwasm)?,
+        #[cfg(not(debug_assertions))]
+        None => unreachable!("verify_for_host never skips verification in release builds"),
+    };
+    startup::mark(Phase::ComponentDeserialized);
+    Ok(LoadedComponent { engine, component })
+}
+
+/// Background handle for [`load_component`] used by the windowed driver to
+/// overlap `.cwasm` verification and deserialization with window + GPU setup.
+/// Joins cleanly on drop if window/GPU creation fails before [`Self::join`].
+pub struct ComponentPreload(Option<std::thread::JoinHandle<Result<LoadedComponent>>>);
+
+impl ComponentPreload {
+    pub fn spawn(opts: &Opts) -> Self {
+        let opts = opts.clone();
+        let handle = std::thread::Builder::new()
+            .name("zenith-load".into())
+            .spawn(move || load_component(&opts))
+            .ok();
+        Self(handle)
+    }
+
+    pub fn join(mut self, opts: &Opts) -> Result<LoadedComponent> {
+        match self.0.take() {
+            Some(handle) => join_loader_handle(handle),
+            None => load_component(opts),
+        }
+    }
+}
+
+impl Drop for ComponentPreload {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn join_loader_handle<T>(handle: std::thread::JoinHandle<Result<T>>) -> Result<T> {
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            bail!("component loader thread panicked: {msg}")
+        }
+    }
+}
+
+/// Engine + store + instance, wired to `gpu` and (optionally) a real window.
+/// Loads the component synchronously on the caller's thread (used by headless).
+pub fn start_session(
+    opts: &Opts,
+    signal: Arc<WakeSignal>,
+    window: Option<Arc<Window>>,
+    gpu: &Gpu,
+) -> Result<Session> {
+    let loaded = load_component(opts)?;
+    start_session_with(opts, loaded, signal, window, gpu)
+}
+
+/// Store + instance wired to `gpu` and (optionally) a real window, using a
+/// preloaded [`LoadedComponent`].
+pub fn start_session_with(
+    opts: &Opts,
+    loaded: LoadedComponent,
+    signal: Arc<WakeSignal>,
+    window: Option<Arc<Window>>,
+    gpu: &Gpu,
+) -> Result<Session> {
+    let LoadedComponent { engine, component } = loaded;
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -208,20 +301,6 @@ pub fn start_session(
         )
         .build();
 
-    // The single shared engine: UI store, worker stores, and every cancel token.
-    let engine = build_engine_with(EngineOpts {
-        debug_symbols,
-        worker_hard_cap_bytes: opts.worker_hard_cap_bytes(),
-    })?;
-    startup::mark(Phase::EngineBuilt);
-    let component = match &verified {
-        Some(artifact) => crate::meta::deserialize_verified(&engine, artifact, &opts.cwasm)?,
-        #[cfg(debug_assertions)]
-        None => crate::meta::load_unverified_test_only(&engine, &opts.cwasm)?,
-        #[cfg(not(debug_assertions))]
-        None => unreachable!("verify_for_host never skips verification in release builds"),
-    };
-    startup::mark(Phase::ComponentDeserialized);
     let (poll_notifier, poll_thread) = PollThread::spawn(Arc::clone(&gpu.global))?;
     let shell = ShellState::new(window.clone(), gpu.surface_config());
     let redraw_flag = Arc::clone(&shell.redraw_requested);
@@ -260,6 +339,7 @@ pub fn start_session(
     Ok(Session {
         runner,
         services,
+        profile,
         redraw_flag,
         _poll_thread: poll_thread,
     })
@@ -427,5 +507,19 @@ mod tests {
         assert!(e.to_string().contains("--open"), "{e}");
         let e = resolve_startup_files(std::slice::from_ref(&dir.0), &[]).unwrap_err();
         assert!(e.to_string().contains("not a regular file"), "{e}");
+    }
+
+    #[test]
+    fn loader_handle_propagates_ok_err_and_panics() {
+        let ok = std::thread::spawn(|| Ok::<u32, wasmtime::Error>(42));
+        assert_eq!(join_loader_handle(ok).unwrap(), 42);
+
+        let err = std::thread::spawn(|| -> Result<u32> { bail!("meta mismatch") });
+        let e = join_loader_handle(err).unwrap_err();
+        assert!(e.to_string().contains("meta mismatch"), "{e}");
+
+        let panicked = std::thread::spawn(|| -> Result<u32> { panic!("boom") });
+        let e = join_loader_handle(panicked).unwrap_err();
+        assert!(e.to_string().contains("component loader thread panicked: boom"), "{e}");
     }
 }

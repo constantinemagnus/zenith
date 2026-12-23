@@ -363,10 +363,12 @@ mod launcher {
             options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options.open(path)?;
-        if !file.metadata()?.is_file() {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             bail!("not a regular file");
         }
-        let mut bytes = Vec::new();
+        let cap = usize::try_from(meta.len().min(MAX_ARGS_BYTES).saturating_add(1)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
         file.take(MAX_ARGS_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_ARGS_BYTES {
             bail!("larger than {MAX_ARGS_BYTES} bytes");

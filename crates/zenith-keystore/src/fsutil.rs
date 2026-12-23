@@ -162,7 +162,8 @@ pub fn read_cache_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if !regular {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let mut bytes = Vec::new();
+    let cap = usize::try_from(meta.len().min(max_bytes).saturating_add(1)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(
@@ -300,6 +301,13 @@ mod tests {
         fs::write(&real, b"12345678").unwrap();
 
         assert_eq!(read_cache_file(&real, 8).unwrap(), b"12345678");
+        // Verify pre-allocation avoids reallocations for larger files.
+        let big = dir.join("big");
+        let payload = vec![0x5au8; 64 * 1024];
+        fs::write(&big, &payload).unwrap();
+        let got = read_cache_file(&big, 128 * 1024).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(got.capacity(), payload.len() + 1);
         assert_eq!(read_cache_file(&real, 7).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(read_cache_file(&dir.join("none"), 8).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(read_cache_file(&dir, 8).is_err());

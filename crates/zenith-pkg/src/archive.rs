@@ -308,7 +308,8 @@ fn read_detached_signature(path: &Path) -> Result<SignatureBox> {
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
+    let cap = usize::try_from(meta.len().min(MAX_SIG_BYTES).saturating_add(1)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
     file.take(MAX_SIG_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SIG_BYTES {
         return Err(PkgError::LimitExceeded(format!(
