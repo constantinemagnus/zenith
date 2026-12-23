@@ -813,11 +813,11 @@ pub fn read_buffer(
     let map_lock = buffer.map_lock;
     // Register the mapping under `map_lock` so its generation strictly orders against
     // any concurrent or subsequent `unmap`/`destroy`/`map-async`. Immediate rejections
-    // invoke `Readback::finish(Err(_))` synchronously without taking `map_lock`.
+    // invoke `Readback::finish(Err(_))` synchronously without taking `map_lock`, and must not
+    // change the generation: another readback of this buffer may still be in flight.
     let pending = {
         let mut map_gen = map_lock.lock().unwrap();
-        *map_gen = map_gen.wrapping_add(1);
-        let generation = *map_gen;
+        let generation = map_gen.wrapping_add(1);
         let readback = Readback {
             global: Arc::downgrade(global),
             buffer: Some(buffer.id),
@@ -832,7 +832,11 @@ pub fn read_buffer(
             host: wgpu_core::device::HostMap::Read,
             callback: Some(Box::new(move |mapped| readback.finish(mapped))),
         };
-        global.buffer_map_async(id, offset, Some(size), op).is_ok()
+        let accepted = global.buffer_map_async(id, offset, Some(size), op).is_ok();
+        if accepted {
+            *map_gen = generation;
+        }
+        accepted
     };
     if pending {
         poll.notify(PollDevicesRequest::new());
@@ -1173,6 +1177,37 @@ mod tests {
         assert_eq!(st.services.in_flight(), 0);
         drop(st);
         assert_eq!(hub(&gpu.global).buffers.num_allocated, 0);
+    }
+
+    /// A read rejected because another one is in flight must neither fail that one nor leave
+    /// the buffer mapped.
+    #[test]
+    fn rejected_read_leaves_the_pending_one_alone() {
+        let Harness { _rt, gpu, _poll, mut st } = harness(); // reverse drop order: st first
+        let dev = st.host_device().unwrap();
+        let usage = webgpu::GpuBufferUsage::COPY_DST | webgpu::GpuBufferUsage::MAP_READ;
+        let buf = create_buffer(&mut st, &dev, 64, usage);
+        let BufferInfo { id, map_lock, size, usage } = host::buffer_info(&st.table, &buf).unwrap();
+        let budget = Arc::clone(&st.services.blob_budget);
+        let (tx, rx) = mpsc::channel();
+        let read = |poll: &dyn PollNotifier, n: u32| {
+            let buffer = BufferInfo { id: Arc::clone(&id), map_lock: Arc::clone(&map_lock), size, usage };
+            let tx = tx.clone();
+            let done = move |r: Result<HostBlob, String>| tx.send((n, r.map(|b| b.data.to_vec()))).unwrap();
+            read_buffer(&gpu.global, poll, &budget, buffer, 0, 16, Box::new(done));
+        };
+        // `read_buffer` notifies between registering its map and polling, so read 2 starts while
+        // read 1 is pending.
+        let idle = |_: PollDevicesRequest| {};
+        let start_second = |_: PollDevicesRequest| read(&idle, 2);
+        read(&start_second, 1);
+        read(&idle, 3);
+
+        let done: Vec<_> = rx.try_iter().collect();
+        assert_eq!(done.len(), 3, "{done:?}");
+        assert!(matches!(&done[0], (2, Err(e)) if e.starts_with("map_async: ")), "{done:?}");
+        assert_eq!(done[1], (1, Ok(vec![0; 16])), "{done:?}");
+        assert_eq!(done[2], (3, Ok(vec![0; 16])), "the buffer was left mapped");
     }
 
     #[test]
