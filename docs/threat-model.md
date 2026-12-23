@@ -10,14 +10,18 @@ The profile is set in the bundle's manifest and shown before you install.
 | | `scoped` (default) | `strict` | `host` |
 |---|---|---|---|
 | Read a file you open (command line, picker, drop) | yes | yes | yes |
-| Read that file's folder and its subfolders | yes | no | yes |
+| Read the other files directly in that file's folder | yes | no | yes |
+| Read files in its subfolders | no | no | yes |
 | Write into that folder | no | no | yes |
 | Open or atomically replace a file by path | no | no | yes, with your user's rights |
 
 In every profile, an app:
 
-- **can** read and write the clipboard at any time, without a prompt, unless its manifest sets
-  `clipboard = false`;
+- **can** read and write the clipboard without a prompt, but only while its window has keyboard focus,
+  and never if its manifest sets `clipboard = false`. Focus is checked when a request is accepted, so one
+  started while focused may still finish after focus is lost. Without a window (`--headless`), requests
+  fail unless `--mock-clipboard` replaces the system clipboard with a fake one for tests. A focused app
+  can still read whatever you copied elsewhere;
 - **can** use the GPU, read installed fonts, see its command line, and use clocks, random numbers,
   standard input and output;
 - **cannot** use the network: sockets and name lookup are refused. An app can still pass data to
@@ -27,8 +31,10 @@ In every profile, an app:
 - **cannot** open Zenith's own data and cache directories, including through symlinks, hard links or
   a parent directory. For that reason, opening a file directly in `$HOME` does not grant its folder.
 
-`scoped` is broader than one file: opening `~/Pictures/a.jpg` lets the app read all of
-`~/Pictures`.
+`scoped` is broader than one file: opening `~/Pictures/a.jpg` lets the app list `~/Pictures` and read
+every file directly in it. It sees the names and metadata of subfolders such as `~/Pictures/2024`, but
+cannot open or list them or look up anything inside. Symlinks in the folder work only if they lead to
+another file directly in it. The file you open yourself may be a symlink to anywhere.
 
 Memory is capped (UI 256 MiB, each worker 128 MiB by default and at most 512 MiB), as are pending
 requests and host buffers. CPU and GPU time are not: an app can hang its own window, and heavy GPU

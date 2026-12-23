@@ -158,6 +158,9 @@ pub struct Session {
     pub services: Arc<Services>,
     pub profile: HostProfile,
     pub redraw_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with `SystemState::focused`: the windowed driver stores every
+    /// `WindowEvent::Focused` here, and clipboard requests are refused while false.
+    pub focus_flag: Arc<std::sync::atomic::AtomicBool>,
     _poll_thread: PollThread,
 }
 
@@ -304,6 +307,10 @@ pub fn start_session_with(
     let (poll_notifier, poll_thread) = PollThread::spawn(Arc::clone(&gpu.global))?;
     let shell = ShellState::new(window.clone(), gpu.surface_config());
     let redraw_flag = Arc::clone(&shell.redraw_requested);
+    // Without a window there is no focus, so headless runs get the mock clipboard only.
+    let focused = window.as_ref().map_or(opts.mock_clipboard, |w| w.has_focus());
+    let system = SystemState::with_policy(!opts.headless, !opts.no_clipboard, focused);
+    let focus_flag = Arc::clone(&system.focused);
     let profile = HostProfile::new(opts.profile);
     let state = HostState {
         wasi,
@@ -311,7 +318,7 @@ pub fn start_session_with(
         services: Arc::clone(&services),
         profile: profile.clone(),
         shell,
-        system: SystemState::with_policy(!opts.headless, !opts.no_clipboard),
+        system,
         gpu: gpu.shared(poll_notifier),
         canceller: EpochCanceller::with_tokio(engine.clone(), tokio_rt.handle().clone()),
         limiter: MemLimiter::new(POOL_MAX_MEMORY_BYTES as u64),
@@ -341,6 +348,7 @@ pub fn start_session_with(
         services,
         profile,
         redraw_flag,
+        focus_flag,
         _poll_thread: poll_thread,
     })
 }

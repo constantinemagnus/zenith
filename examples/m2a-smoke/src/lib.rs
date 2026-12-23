@@ -429,7 +429,13 @@ impl Smoke {
         let i = &mut self.input;
         match &s.event {
             InputEvent::Resized(_) => i.resized += 1,
-            InputEvent::Focused(_) => i.focused += 1,
+            InputEvent::Focused(focused) => {
+                i.focused += 1;
+                // The host refuses the clipboard until the window has focus.
+                if *focused && !self.headless && self.clip == Clip::Idle {
+                    self.clip_start();
+                }
+            }
             InputEvent::CloseRequested => self.quit = true,
             InputEvent::PointerMoved(_) => i.pointer_moved += 1,
             InputEvent::PointerButton(_) => i.pointer_button += 1,
@@ -691,7 +697,10 @@ impl ZenithApp for Smoke {
         s.check_fonts_and_memory();
         s.check_gpu_bridge_handles();
         s.start_host_fs();
-        s.clip_start();
+        // With a window, `on_input` starts this once the window has focus.
+        if s.headless {
+            s.clip_start();
+        }
         s
     }
 

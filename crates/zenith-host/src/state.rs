@@ -38,7 +38,8 @@ pub type ReadReservation = BlobReservation;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CapabilityProfile {
     /// Default: denies `open-host-path` / `write-atomic`, keeps read-only
-    /// `parent_dir` on user-opened files for descriptor-only folder scrubbing.
+    /// `parent_dir` on user-opened files for descriptor-only folder scrubbing
+    /// of the file's direct siblings (never of subdirectories).
     #[default]
     Scoped,
     /// Denies `open-host-path` / `write-atomic` AND omits `parent_dir`.
@@ -66,6 +67,12 @@ impl CapabilityProfile {
     }
 
     pub fn parent_dir_writable(self) -> bool {
+        matches!(self, Self::Host)
+    }
+
+    /// Whether a directory descriptor also gives access to what is in its
+    /// subdirectories, or only to its direct entries.
+    pub fn allows_subdir_traversal(self) -> bool {
         matches!(self, Self::Host)
     }
 }

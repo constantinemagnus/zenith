@@ -723,10 +723,11 @@ impl Readback {
                     Err("buffer was unmapped or remapped before readback completed".into())
                 } else {
                     let blob = match global.buffer_get_mapped_range(**buffer, self.offset, Some(self.size)) {
-                        // SAFETY: `map_lock` prevents any concurrent `buffer_unmap` or
-                        // `buffer_destroy` on this buffer until after the slice is copied
-                        // and `buffer_unmap` runs below.
                         Ok((ptr, len)) => {
+                            // SAFETY: wgpu-core returned `ptr` for `len` mapped bytes, and
+                            // `map_lock` prevents any concurrent `buffer_unmap` or
+                            // `buffer_destroy` on this buffer until after the slice is copied
+                            // and `buffer_unmap` runs below.
                             let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len as usize) };
                             let mut bytes = Vec::new();
                             match bytes.try_reserve_exact(slice.len()) {

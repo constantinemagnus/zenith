@@ -12,7 +12,7 @@ Zenith tries a simpler route. You compile an app once into a single `.zenith` fi
 
 - **One file, actually small.** My [candela](https://github.com/constantinemagnus/candela) image viewer port ships as a **3.11 MiB** `.zenith` file instead of a 24 MiB native binary, runs straight on the GPU at **120 Hz**, and sits near zero CPU when idle.
 - **No browser inside.** Apps draw directly with Vulkan, Metal, or DirectX 12, use your system fonts, clipboard, and file dialogs, and work normally from both your launcher and your terminal.
-- **Sane defaults without the portal circus.** By default, an app can only read files you actually open (plus that file's folder), has **no network access**, and is checked with Ed25519 signatures. No endless permission prompts.
+- **Sane defaults without the portal circus.** By default, an app can only read files you actually open (plus the other files directly in that folder, not its subfolders), has **no network access**, and is checked with Ed25519 signatures. No endless permission prompts.
 
 ## How it compares
 
@@ -93,13 +93,14 @@ Every bundle declares a filesystem profile in its manifest, shown before install
 | Capability | `scoped` (default) | `strict` | `host` |
 | :--- | :--- | :--- | :--- |
 | Read files you open (CLI, picker, drop) | Yes | Yes | Yes |
-| Read that file's folder and subfolders | Yes | No | Yes |
+| Read other files directly in that file's folder | Yes | No | Yes |
+| Read files in its subfolders | No | No | Yes |
 | Write into that folder | No | No | Yes |
 | Open or replace arbitrary paths | No | No | Yes (your user's rights) |
 
 Across all profiles:
 
-- **Offline and isolated from your shell.** No network sockets, no DNS, no spawning processes, and no environment variables. Apps can never touch Zenith's own data or cache directories (so opening a file directly inside `$HOME` does not grant access to `$HOME`). Clipboard is allowed unless the manifest sets `clipboard = false`. Memory is capped (256 MiB UI, 128–512 MiB per worker), though CPU and GPU time are not.
+- **Offline and isolated from your shell.** No network sockets, no DNS, no spawning processes, and no environment variables. Apps can never touch Zenith's own data or cache directories (so opening a file directly inside `$HOME` does not grant access to `$HOME`). The clipboard works only while the app's window has keyboard focus, and not at all if the manifest sets `clipboard = false`. Memory is capped (256 MiB UI, 128–512 MiB per worker), though CPU and GPU time are not.
 - **Signed bundles.** Packages carry an Ed25519 signature in Zenith's own `.zsig` format, which leaves room for other algorithms later. Trust is on first use: `zenith install` rejects unsigned bundles unless `--unsigned` is passed and pins the signer, and `zenith update` rejects any other signer unless `--trust-new-key` is passed.
 - **Authenticated native cache.** Locally compiled `.cwasm` files are verified with HMAC-SHA256 before loading, using a per-user key stored in your OS keyring (with a `0600` file fallback if no keyring is available).
 
