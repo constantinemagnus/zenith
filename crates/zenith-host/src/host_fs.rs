@@ -168,31 +168,48 @@ fn open_at_sandboxed(
         open_mode |= OpenMode::READ;
     }
 
-    if perms.write_not_permitted() && (create || open_mode.contains(OpenMode::WRITE)) {
-        return Err(ErrorCode::NotPermitted);
+    let mutate_dir = flags.contains(Wdf::MUTATE_DIRECTORY);
+    if perms.write_not_permitted() && (mutate_dir || open_mode.contains(OpenMode::WRITE)) {
+        return Err(ErrorCode::ReadOnly);
     }
 
     #[cfg(unix)]
+    let opened = open_at_sandboxed_unix(
+        base_dir,
+        path,
+        path_flags,
+        open_flags,
+        flags,
+        perms,
+        open_mode,
+        protected_dirs,
+    );
+    #[cfg(windows)]
+    let opened = crate::host_fs_windows::open_at_sandboxed_windows(
+        base_dir,
+        path,
+        path_flags,
+        open_flags,
+        flags,
+        perms,
+        open_mode,
+        protected_dirs,
+    );
+    #[cfg(not(any(unix, windows)))]
+    let opened = {
+        let _ = (base_dir, path, path_flags, perms);
+        Err(if protected_dirs.is_empty() { ErrorCode::Unsupported } else { ErrorCode::Access })
+    };
+
+    let mut opened = opened?;
+    // `get-flags` reports this bit of a directory as `mutate-directory`; what the guest may
+    // do is up to `perms`. On a file it would claim write access that the handle lacks.
+    if let Descriptor::Dir(dir) = &mut opened
+        && mutate_dir
     {
-        open_at_sandboxed_unix(
-            base_dir,
-            path,
-            path_flags,
-            open_flags,
-            flags,
-            perms,
-            open_mode,
-            protected_dirs,
-        )
+        dir.open_mode |= OpenMode::WRITE;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (base_dir, path, path_flags, open_flags, flags, perms, open_mode);
-        if !protected_dirs.is_empty() {
-            return Err(ErrorCode::Access);
-        }
-        Err(ErrorCode::Unsupported)
-    }
+    Ok(opened)
 }
 
 #[cfg(unix)]
@@ -2116,10 +2133,11 @@ impl Host for FsCtx<'_> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom};
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -2133,6 +2151,7 @@ mod tests {
     /// permissions ONLY on paths explicitly registered via [`Tmp::chmod`].
     struct Tmp {
         root: PathBuf,
+        #[cfg(unix)]
         chmod_restore: Vec<PathBuf>,
     }
     impl Tmp {
@@ -2149,6 +2168,7 @@ mod tests {
                     Ok(()) => {
                         return Self {
                             root: p,
+                            #[cfg(unix)]
                             chmod_restore: Vec::new(),
                         };
                     }
@@ -2163,6 +2183,7 @@ mod tests {
             std::fs::write(&p, data).unwrap();
             p
         }
+        #[cfg(unix)]
         fn chmod(&mut self, path: PathBuf, mode: u32) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -2171,12 +2192,18 @@ mod tests {
     }
     impl Drop for Tmp {
         fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
+            #[cfg(unix)]
             for p in &self.chmod_restore {
+                use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// `File::open` cannot open directories on Windows.
+    fn open_dir(p: &Path) -> std::fs::File {
+        open_parent_dir_nonblock(p).unwrap()
     }
 
     struct Env {
@@ -2214,7 +2241,7 @@ mod tests {
             }
         }
         fn push_dir(&mut self, p: &Path) -> Resource<Descriptor> {
-            let d = std::fs::File::open(p).unwrap();
+            let d = open_dir(p);
             self.table.push(dir_descriptor(d, FsPerms::ReadOnly, OpenMode::READ)).unwrap()
         }
         fn push_file(&mut self, f: std::fs::File) -> Resource<Descriptor> {
@@ -2282,7 +2309,6 @@ mod tests {
     fn open_child_rejects_traversal_symlinks_subdirs_and_bad_descriptors() {
         let t = Tmp::new("child-bad");
         let target = t.file("real.txt", b"x");
-        std::os::unix::fs::symlink(&target, t.root.join("link")).unwrap();
         std::fs::create_dir(t.root.join("sub")).unwrap();
         t.file("sub/inner.txt", b"y");
         let mut e = env();
@@ -2290,16 +2316,20 @@ mod tests {
         for bad in ["..", ".", "../x", "a/b", "sub/inner.txt", "a\\b", "", "a\0b"] {
             assert!(e.open_child(&d, bad).is_err(), "accepted {bad:?}");
         }
-        let err = e.open_child(&d, "link").unwrap_err();
-        assert!(err.contains("symbolic link"), "{err}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, t.root.join("link")).unwrap();
+            let err = e.open_child(&d, "link").unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            // FIFO: O_NONBLOCK means no hang, then rejected as non-regular.
+            let fifo = std::ffi::CString::new(t.root.join("fifo").as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(e.open_child(&d, "fifo").is_err());
+        }
         let err = e.open_child(&d, "sub").unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(e.open_child(&d, "missing").is_err());
-        // FIFO: O_NONBLOCK means no hang, then rejected as non-regular.
-        let fifo = std::ffi::CString::new(t.root.join("fifo").as_os_str().as_bytes()).unwrap();
-        // SAFETY: valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(e.open_child(&d, "fifo").is_err());
         // A file descriptor is not a directory.
         let f = e.push_file(std::fs::File::open(&target).unwrap());
         let err = e.open_child(&f, "real.txt").unwrap_err();
@@ -2308,7 +2338,7 @@ mod tests {
         let wd = e
             .table
             .push(dir_descriptor(
-                std::fs::File::open(&t.root).unwrap(),
+                open_dir(&t.root),
                 FsPerms::ReadOnly,
                 OpenMode::WRITE,
             ))
@@ -2319,6 +2349,8 @@ mod tests {
 
     #[test]
     fn read_to_blob_reads_from_offset_zero_without_moving_cursor() {
+        // Windows moves the cursor, see `read_at`.
+        let cursor_after = if cfg!(windows) { 13 } else { 7 };
         let t = Tmp::new("read-ok");
         let p = t.file("data.bin", b"hello, zenith");
         let mut f = std::fs::File::open(&p).unwrap();
@@ -2339,7 +2371,7 @@ mod tests {
             }
             _ => panic!("expected ReadDone(Ok)"),
         }
-        assert_eq!((&probe).stream_position().unwrap(), 7);
+        assert_eq!((&probe).stream_position().unwrap(), cursor_after);
     }
 
     #[test]
@@ -2402,6 +2434,7 @@ mod tests {
 
     #[test]
     fn list_dir_returns_sorted_utf8_names_and_keeps_cursor() {
+        #[cfg_attr(windows, expect(unused_mut, reason = "only `chmod` needs it"))]
         let mut t = Tmp::new("list-ok");
         for n in ["b.txt", "a.png", "C", ".dot"] {
             t.file(n, b"");
@@ -2410,6 +2443,7 @@ mod tests {
         // Unreadable subdirectory: still a listed name (listing reads names only).
         let locked = t.root.join("locked");
         std::fs::create_dir(&locked).unwrap();
+        #[cfg(unix)]
         t.chmod(locked, 0o000);
         // Non-UTF-8 name: skipped without failing the listing. Linux only: APFS refuses
         // to create such a name (EILSEQ).
@@ -2437,7 +2471,7 @@ mod tests {
             }
         }
         // Entry and byte limits are enforced cleanly without aborting.
-        let dir_file = std::fs::File::open(&t.root).unwrap();
+        let dir_file = open_dir(&t.root);
         let b = Arc::new(ReadBudget::with_cap(100));
         assert!(list_dir_blocking_capped(&dir_file, 3, MAX_DIR_BYTES, &b, u64::MAX).is_err());
         assert_eq!(b.reserved(), 0);
@@ -2471,7 +2505,7 @@ mod tests {
         let wd = e
             .table
             .push(dir_descriptor(
-                std::fs::File::open(&t.root).unwrap(),
+                open_dir(&t.root),
                 FsPerms::ReadOnly,
                 OpenMode::WRITE,
             ))
@@ -2514,6 +2548,8 @@ mod tests {
         assert!(!e.services.has_completions());
     }
 
+    /// Links and inode checks throughout; `windows_tests` has the Windows counterparts.
+    #[cfg(unix)]
     #[test]
     fn capability_profiles_scoped_strict_and_host_self_protection() {
         use crate::state::{CapabilityProfile, HostState};
@@ -2705,6 +2741,7 @@ mod tests {
         assert!(verify_dir_fd_not_protected_or_ancestor(&d_ok, &e.profile.protected_dirs).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn incomplete_protected_inventory_fails_closed() {
         use crate::state::CapabilityProfile;
@@ -2820,7 +2857,7 @@ mod tests {
 
         // Even when the protected root does not exist yet on disk, its existing parent
         // directory is recorded in `ancestor_ids` so directory opens on the parent fail.
-        let parent_fd = std::fs::File::open(&t.root).unwrap();
+        let parent_fd = open_dir(&t.root);
         assert!(verify_dir_fd_not_protected_or_ancestor(&parent_fd, &[nonexistent_root]).is_err());
 
         #[cfg(target_os = "macos")]
@@ -2854,11 +2891,14 @@ mod tests {
         let prot = vec![missing.clone(), support.join("absent/zenith")];
 
         // The existing parent is an ancestor, never a protected directory itself.
-        let ids = collect_protected_ids(&prot);
-        assert!(ids.complete && ids.dir_ids.is_empty() && ids.file_ids.is_empty());
-        let id = |p: &Path| stat_dev_ino(&std::fs::metadata(p).unwrap());
-        assert!(ids.ancestor_ids.contains(&id(&support)));
-        assert!(!ids.ancestor_ids.contains(&id(&sibling)));
+        #[cfg(unix)]
+        {
+            let ids = collect_protected_ids(&prot);
+            assert!(ids.complete && ids.dir_ids.is_empty() && ids.file_ids.is_empty());
+            let id = |p: &Path| stat_dev_ino(&std::fs::metadata(p).unwrap());
+            assert!(ids.ancestor_ids.contains(&id(&support)));
+            assert!(!ids.ancestor_ids.contains(&id(&sibling)));
+        }
 
         let mut e = env_with_profile(HostProfile::with_protected_dirs(CapabilityProfile::Host, prot.clone()));
         let mut open = |p: &Path, open_flags, flags| {
@@ -2886,105 +2926,330 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wasi_open_at_blocks_protected_hardlinks_and_enforces_sandbox() {
-        use wasi_fs_types::{DescriptorFlags as Wdf, ErrorCode, OpenFlags as Wof, PathFlags as Wpf};
+    use wasi_fs_types::{
+        DescriptorFlags as Wdf, ErrorCode, OpenFlags as Wof, PathFlags as Wpf,
+    };
 
-        // Ensure the wrapped WASI linker registers cleanly for host & worker.
+    fn rw() -> Wdf {
+        Wdf::READ | Wdf::WRITE
+    }
+
+    /// `normal/{ok.txt,sub/note.txt}` next to the protected `zenith-data/keys/cache.hmac`.
+    struct OpenAt {
+        t: Tmp,
+        dir: std::fs::File,
+        perms: FsPerms,
+        prot: Vec<PathBuf>,
+    }
+
+    impl OpenAt {
+        fn new(tag: &str) -> Self {
+            let t = Tmp::new(tag);
+            std::fs::create_dir_all(t.root.join("normal/sub")).unwrap();
+            std::fs::create_dir_all(t.root.join("zenith-data/keys")).unwrap();
+            t.file("zenith-data/keys/cache.hmac", b"key-bytes");
+            t.file("normal/ok.txt", b"original");
+            t.file("normal/sub/note.txt", b"in-sub");
+            Self {
+                dir: open_dir(&t.root.join("normal")),
+                perms: FsPerms::ReadWrite,
+                prot: vec![t.root.join("zenith-data")],
+                t,
+            }
+        }
+        fn open(&self, path: &str, open_flags: Wof, flags: Wdf) -> Result<Descriptor, ErrorCode> {
+            let follow = Wpf::SYMLINK_FOLLOW;
+            open_at_sandboxed(&self.dir, path, follow, open_flags, flags, self.perms, &self.prot)
+        }
+        /// Open for reading.
+        fn read(&self, path: &str) -> Result<Descriptor, ErrorCode> {
+            self.open(path, Wof::empty(), Wdf::READ)
+        }
+        /// What `path` below the temp dir holds.
+        fn on_disk(&self, path: &str) -> Vec<u8> {
+            std::fs::read(self.t.root.join(path)).unwrap()
+        }
+    }
+
+    fn contents(d: Descriptor) -> String {
+        match d {
+            Descriptor::File(f) => std::io::read_to_string(&*f.file).unwrap(),
+            Descriptor::Dir(_) => panic!("expected file"),
+        }
+    }
+
+    macro_rules! assert_code {
+        ($result:expr, $code:pat, $($what:tt)+) => {
+            match $result {
+                Err($code) => {}
+                Err(e) => panic!("{}: {e:?}", format_args!($($what)+)),
+                Ok(_) => panic!("{}: opened", format_args!($($what)+)),
+            }
+        };
+    }
+
+    #[test]
+    fn wasi_linker_builds_with_the_shadowed_open_at() {
         let engine = crate::runner::build_engine().unwrap();
         assert!(crate::runner::build_linker(&engine).is_ok());
+    }
 
-        let t = Tmp::new("wasi-open-at");
-        let normal = t.root.join("normal");
-        let sub = normal.join("sub");
-        let protected = t.root.join("zenith-data");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(protected.join("keys")).unwrap();
-
-        let key_file = t.file("zenith-data/keys/cache.hmac", b"key-bytes");
-        let ok_file = t.file("normal/ok.txt", b"original");
-        let sub_file = t.file("normal/sub/note.txt", b"in-sub");
-        let hardlink = normal.join("hardlink-key");
-        std::fs::hard_link(&key_file, &hardlink).unwrap();
-        std::os::unix::fs::symlink("sub/note.txt", normal.join("rel-ok")).unwrap();
-        std::os::unix::fs::symlink(&key_file, normal.join("abs-escape")).unwrap();
-        std::os::unix::fs::symlink("../zenith-data/keys/cache.hmac", normal.join("rel-escape")).unwrap();
-        std::os::unix::fs::symlink("ok.txt/", normal.join("link-slash")).unwrap();
-        std::os::unix::fs::symlink("ok.txt/.", normal.join("link-dot")).unwrap();
-
-        let dir_fd = std::fs::File::open(&normal).unwrap();
-        let prot = vec![protected];
-
-        // Read-only AND WRITE|TRUNCATE on external hardlink to protected file -> ErrorCode::Access.
-        assert!(matches!(
-            open_at_sandboxed(&dir_fd, "hardlink-key", Wpf::empty(), Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot),
-            Err(ErrorCode::Access)
-        ));
-        assert!(matches!(
-            open_at_sandboxed(
-                &dir_fd,
-                "hardlink-key",
-                Wpf::empty(),
-                Wof::CREATE | Wof::TRUNCATE,
-                Wdf::READ | Wdf::WRITE,
-                FsPerms::ReadWrite,
-                &prot
-            ),
-            Err(ErrorCode::Access)
-        ));
-        assert_eq!(std::fs::read(&key_file).unwrap(), b"key-bytes");
-
-        // Directory-implying suffixes (direct and via symlink) must NOT truncate ok.txt.
-        for bad in ["ok.txt/", "ok.txt/.", "link-slash", "link-dot"] {
-            assert!(
-                open_at_sandboxed(
-                    &dir_fd,
-                    bad,
-                    Wpf::SYMLINK_FOLLOW,
-                    Wof::CREATE | Wof::TRUNCATE,
-                    Wdf::READ | Wdf::WRITE,
-                    FsPerms::ReadWrite,
-                    &prot
-                )
-                .is_err(),
-                "open_at must reject {bad}"
-            );
+    #[test]
+    fn wasi_open_at_opens_files_and_directories_below_the_descriptor() {
+        let o = OpenAt::new("at-read");
+        for path in ["ok.txt", "./ok.txt", "sub/../ok.txt", "sub/.././sub/..//ok.txt"] {
+            assert_eq!(contents(o.read(path).unwrap()), "original", "{path}");
         }
-        assert_eq!(std::fs::read(&ok_file).unwrap(), b"original");
+        assert_eq!(contents(o.read("sub/note.txt").unwrap()), "in-sub");
+        for path in ["sub", "sub/", "sub/.", ".", "./", "sub/..", "sub/../sub"] {
+            for open_flags in [Wof::empty(), Wof::DIRECTORY] {
+                match o.open(path, open_flags, Wdf::READ) {
+                    Ok(Descriptor::Dir(d)) => assert_eq!(d.perms, FsPerms::ReadWrite),
+                    Ok(Descriptor::File(_)) => panic!("{path}: a file"),
+                    Err(e) => panic!("{path}: {e:?}"),
+                }
+            }
+        }
+        // A returned directory works as the base of the next open.
+        let Ok(Descriptor::Dir(sub)) = o.read("sub") else { panic!("expected dir") };
+        let open_in_sub = |path| {
+            let (follow, none) = (Wpf::SYMLINK_FOLLOW, Wof::empty());
+            open_at_sandboxed(&sub.dir, path, follow, none, Wdf::READ, sub.perms, &o.prot)
+        };
+        assert_eq!(contents(open_in_sub("note.txt").unwrap()), "in-sub");
+        assert_code!(open_in_sub("../ok.txt"), ErrorCode::NotPermitted, "above sub");
 
-        // Sandbox escapes rejected.
-        for bad in ["../zenith-data/keys/cache.hmac", "/etc/passwd", "abs-escape", "rel-escape"] {
-            assert!(
-                open_at_sandboxed(&dir_fd, bad, Wpf::SYMLINK_FOLLOW, Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot).is_err(),
-                "open_at must reject sandbox escape {bad}"
-            );
+        assert_code!(o.read("missing"), ErrorCode::NoEntry, "missing");
+        assert_code!(o.read("missing/a"), ErrorCode::NoEntry, "missing/a");
+        assert_code!(o.read("ok.txt/a"), ErrorCode::NotDirectory, "ok.txt/a");
+        assert_code!(o.open("ok.txt", Wof::DIRECTORY, Wdf::READ), ErrorCode::NotDirectory, "a file");
+        for path in ["sub", ".", "sub/.."] {
+            assert_code!(o.open(path, Wof::empty(), rw()), ErrorCode::IsDirectory, "write {path}");
+            assert_code!(o.open(path, Wof::CREATE, rw()), ErrorCode::IsDirectory, "create {path}");
+            assert_code!(o.open(path, Wof::TRUNCATE, rw()), ErrorCode::IsDirectory, "truncate {path}");
+        }
+    }
+
+    #[test]
+    fn wasi_open_at_creates_and_truncates_only_when_asked() {
+        let o = OpenAt::new("at-create");
+        let write = |path: &str, open_flags, data: &[u8]| match o.open(path, open_flags, rw()) {
+            Ok(Descriptor::File(f)) => std::io::Write::write_all(&mut &*f.file, data).unwrap(),
+            Ok(Descriptor::Dir(_)) => panic!("{path}: a directory"),
+            Err(e) => panic!("{path}: {e:?}"),
+        };
+        write("sub/new.txt", Wof::CREATE, b"new");
+        assert_eq!(o.on_disk("normal/sub/new.txt"), b"new");
+        write("sub/only.txt", Wof::CREATE | Wof::EXCLUSIVE, b"only");
+        assert_eq!(o.on_disk("normal/sub/only.txt"), b"only");
+
+        // Without TRUNCATE, an existing file keeps its contents.
+        write("ok.txt", Wof::empty(), b"");
+        write("ok.txt", Wof::CREATE, b"O");
+        assert_eq!(o.on_disk("normal/ok.txt"), b"Original");
+        for open_flags in [Wof::empty(), Wof::TRUNCATE] {
+            for path in ["ok.txt", "sub"] {
+                let flags = Wof::CREATE | Wof::EXCLUSIVE | open_flags;
+                assert_code!(o.open(path, flags, rw()), ErrorCode::Exist, "exclusive {path}");
+            }
+        }
+        assert_eq!(o.on_disk("normal/ok.txt"), b"Original");
+        write("ok.txt", Wof::TRUNCATE, b"T");
+        assert_eq!(o.on_disk("normal/ok.txt"), b"T");
+        write("ok.txt", Wof::CREATE | Wof::TRUNCATE, b"");
+        assert_eq!(o.on_disk("normal/ok.txt"), b"");
+
+        assert_code!(o.open("no", Wof::TRUNCATE, rw()), ErrorCode::NoEntry, "truncate missing");
+        assert_code!(o.open("no/a", Wof::CREATE, rw()), ErrorCode::NoEntry, "missing parent");
+        assert!(!o.t.root.join("normal/no").exists());
+        let both = Wof::DIRECTORY | Wof::CREATE;
+        assert_code!(o.open("sub", both, Wdf::READ), ErrorCode::Invalid, "create a directory");
+    }
+
+    #[test]
+    fn wasi_open_at_stays_below_the_descriptor() {
+        let o = OpenAt::new("at-escape");
+        for path in [
+            "..",
+            "../",
+            "../normal/ok.txt",
+            "../zenith-data/keys/cache.hmac",
+            "sub/../..",
+            "sub/../../normal/ok.txt",
+            "./../normal",
+            "/",
+            "/etc/passwd",
+        ] {
+            assert_code!(o.read(path), ErrorCode::NotPermitted, "{path}");
+            assert_code!(o.open(path, Wof::CREATE, rw()), ErrorCode::NotPermitted, "create {path}");
+        }
+        // Leaving through a directory that does not exist is no way out either.
+        assert_code!(o.read("missing/../../x"), ErrorCode::NoEntry, "missing/../../x");
+        assert_code!(o.read(""), ErrorCode::NoEntry, "empty");
+        assert_code!(o.read("ok.txt\0"), ErrorCode::Invalid, "NUL");
+    }
+
+    #[test]
+    fn wasi_open_at_refuses_protected_storage_but_not_its_neighbours() {
+        let mut o = OpenAt::new("at-protected");
+        let key = "zenith-data/keys/cache.hmac";
+        std::fs::hard_link(o.t.root.join(key), o.t.root.join("normal/hardlink-key")).unwrap();
+        let ways = [
+            (Wof::empty(), Wdf::READ),
+            (Wof::empty(), rw()),
+            (Wof::TRUNCATE, rw()),
+            (Wof::CREATE | Wof::TRUNCATE, rw()),
+        ];
+        for (open_flags, flags) in ways {
+            assert_code!(o.open("hardlink-key", open_flags, flags), ErrorCode::Access, "hard link");
         }
 
-        // ReadOnly parent forbids WRITE/CREATE/TRUNCATE.
-        assert!(matches!(
-            open_at_sandboxed(&dir_fd, "ok.txt", Wpf::empty(), Wof::TRUNCATE, Wdf::WRITE, FsPerms::ReadOnly, &prot),
-            Err(ErrorCode::NotPermitted)
-        ));
+        // Guests never get this descriptor, but should one contain protected storage:
+        o.dir = open_dir(&o.t.root);
+        for (open_flags, flags) in ways {
+            assert_code!(o.open(key, open_flags, flags), ErrorCode::Access, "{open_flags:?}");
+        }
+        for path in [".", "zenith-data", "zenith-data/keys", "normal/.."] {
+            assert_code!(o.read(path), ErrorCode::Access, "{path}");
+        }
+        assert_code!(o.open("zenith-data/new", Wof::CREATE, rw()), ErrorCode::Access, "create");
+        // Unix leaves an empty file behind.
+        #[cfg(windows)]
+        assert!(!o.t.root.join("zenith-data/new").exists());
+        assert_eq!(o.on_disk(key), b"key-bytes");
 
-        // Normal file, in-sandbox symlink with SYMLINK_FOLLOW, and normal TRUNCATE succeed.
-        assert!(open_at_sandboxed(&dir_fd, "ok.txt", Wpf::empty(), Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot).is_ok());
-        assert!(open_at_sandboxed(&dir_fd, "rel-ok", Wpf::empty(), Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot).is_err());
-        let via_sym = open_at_sandboxed(&dir_fd, "rel-ok", Wpf::SYMLINK_FOLLOW, Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot).unwrap();
-        assert!(matches!(via_sym, Descriptor::File(_)));
-        let _ = sub_file;
-        assert!(open_at_sandboxed(&dir_fd, "ok.txt", Wpf::empty(), Wof::TRUNCATE, Wdf::READ | Wdf::WRITE, FsPerms::ReadWrite, &prot).is_ok());
-        assert_eq!(std::fs::read(&ok_file).unwrap(), b"");
+        assert!(matches!(o.read("normal"), Ok(Descriptor::Dir(_))));
+        assert_eq!(contents(o.read("normal/ok.txt").unwrap()), "original");
+        assert!(o.open("normal/new.txt", Wof::CREATE, rw()).is_ok());
+    }
+
+    #[test]
+    fn wasi_open_at_only_reads_below_a_read_only_descriptor() {
+        let mut o = OpenAt::new("at-readonly");
+        o.perms = FsPerms::ReadOnly;
+        for (path, open_flags, flags) in [
+            ("ok.txt", Wof::empty(), Wdf::WRITE),
+            ("ok.txt", Wof::empty(), rw()),
+            ("ok.txt", Wof::TRUNCATE, Wdf::READ),
+            ("new.txt", Wof::CREATE, Wdf::READ),
+            ("new.txt", Wof::CREATE | Wof::EXCLUSIVE, Wdf::READ),
+            ("ok.txt", Wof::CREATE | Wof::EXCLUSIVE, Wdf::READ),
+            ("sub", Wof::empty(), Wdf::MUTATE_DIRECTORY),
+            ("sub", Wof::DIRECTORY, Wdf::READ | Wdf::MUTATE_DIRECTORY),
+            (".", Wof::empty(), Wdf::READ | Wdf::MUTATE_DIRECTORY),
+            ("sub/..", Wof::empty(), Wdf::READ | Wdf::MUTATE_DIRECTORY),
+        ] {
+            let opened = o.open(path, open_flags, flags);
+            assert_code!(opened, ErrorCode::ReadOnly, "{path} {open_flags:?} {flags:?}");
+        }
+        assert_eq!(o.on_disk("normal/ok.txt"), b"original");
+        assert!(!o.t.root.join("normal/new.txt").exists());
+        match o.read("ok.txt") {
+            Ok(Descriptor::File(f)) => assert_eq!(f.perms, FsPerms::ReadOnly),
+            _ => panic!("expected file"),
+        }
+        match o.open("sub", Wof::DIRECTORY, Wdf::READ) {
+            Ok(Descriptor::Dir(d)) => {
+                assert_eq!(d.perms, FsPerms::ReadOnly);
+                assert_eq!(guest_flags(Descriptor::Dir(d)), Wdf::READ);
+            }
+            _ => panic!("expected dir"),
+        }
+    }
+
+    /// What a guest gets from `descriptor.get-flags`.
+    fn guest_flags(descriptor: Descriptor) -> Wdf {
+        use wasi_fs_types::HostDescriptorWithStore;
+        use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemCtx, WasiFilesystemCtxView};
+
+        type State = (WasiFilesystemCtx, ResourceTable);
+        let mut table = ResourceTable::new();
+        let fd = table.push(descriptor).unwrap();
+        let engine = crate::runner::build_engine().unwrap();
+        let mut store = wasmtime::Store::<State>::new(&engine, (Default::default(), table));
+        let flags = store.run_concurrent(async move |accessor| {
+            let fs = accessor.with_getter::<WasiFilesystem>(|(ctx, table): &mut State| {
+                WasiFilesystemCtxView { ctx, table }
+            });
+            WasiFilesystem::get_flags(&fs, fd).await
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        match rt.block_on(flags).unwrap() {
+            Ok(flags) => flags,
+            Err(e) => panic!("get-flags: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn wasi_open_at_reports_mutate_directory_only_where_requested() {
+        let o = OpenAt::new("at-mutate");
+        let mutate = Wdf::READ | Wdf::MUTATE_DIRECTORY;
+        for path in ["sub", "sub/", "sub/.", ".", "sub/..", "sub/../sub"] {
+            for open_flags in [Wof::empty(), Wof::DIRECTORY] {
+                for flags in [Wdf::READ, mutate] {
+                    let dir = o.open(path, open_flags, flags).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                    assert!(matches!(dir, Descriptor::Dir(_)), "{path}");
+                    assert_eq!(guest_flags(dir), flags, "{path}");
+                }
+            }
+            // It is not a way to open a directory for writing.
+            let write = o.open(path, Wof::empty(), mutate | Wdf::WRITE);
+            assert!(matches!(write, Err(ErrorCode::IsDirectory | ErrorCode::NotDirectory)), "{path}");
+        }
+        // On a file it means nothing, least of all write access.
+        assert_eq!(guest_flags(o.open("ok.txt", Wof::empty(), mutate).unwrap()), Wdf::READ);
+        assert_eq!(guest_flags(o.open("ok.txt", Wof::empty(), rw()).unwrap()), rw());
+    }
+
+    #[test]
+    fn wasi_open_at_directory_suffix_never_opens_or_truncates_a_file() {
+        let o = OpenAt::new("at-suffix");
+        for path in ["ok.txt/", "ok.txt//", "ok.txt/.", "ok.txt/./", "ok.txt/.."] {
+            assert_code!(o.read(path), ErrorCode::NotDirectory, "{path}");
+            for open_flags in [Wof::TRUNCATE, Wof::CREATE, Wof::CREATE | Wof::TRUNCATE] {
+                assert_code!(o.open(path, open_flags, rw()), ErrorCode::NotDirectory, "{path}");
+            }
+        }
+        assert_code!(o.open("new/", Wof::CREATE, rw()), ErrorCode::NotDirectory, "new/");
+        assert!(!o.t.root.join("normal/new").exists());
+        assert_eq!(o.on_disk("normal/ok.txt"), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wasi_open_at_confines_unix_symlinks_and_rejects_fifos() {
+        let o = OpenAt::new("at-unix");
+        let normal = o.t.root.join("normal");
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(target, normal.join(name)).unwrap();
+        };
+        let key = o.t.root.join("zenith-data/keys/cache.hmac");
+        link("sub/note.txt", "rel-ok");
+        link(key.to_str().unwrap(), "abs-escape");
+        link("../zenith-data/keys/cache.hmac", "rel-escape");
+        link("ok.txt/", "link-slash");
+        link("ok.txt/.", "link-dot");
+
+        for bad in ["link-slash", "link-dot"] {
+            assert!(o.open(bad, Wof::CREATE | Wof::TRUNCATE, rw()).is_err(), "{bad}");
+        }
+        assert_eq!(o.on_disk("normal/ok.txt"), b"original");
+        for bad in ["abs-escape", "rel-escape"] {
+            assert_code!(o.read(bad), ErrorCode::NotPermitted, "{bad}");
+        }
+        assert_eq!(contents(o.read("rel-ok").unwrap()), "in-sub");
+        let (stay, none) = (Wpf::empty(), Wof::empty());
+        let unfollowed = open_at_sandboxed(&o.dir, "rel-ok", stay, none, Wdf::READ, o.perms, &o.prot);
+        assert_code!(unfollowed, ErrorCode::Loop, "rel-ok");
 
         // Non-regular special file (FIFO): O_NONBLOCK prevents hang, rejected with ErrorCode::Invalid.
         let fifo = std::ffi::CString::new(normal.join("pipe.fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(matches!(
-            open_at_sandboxed(&dir_fd, "pipe.fifo", Wpf::empty(), Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot),
-            Err(ErrorCode::Invalid)
-        ));
+        assert_code!(o.read("pipe.fifo"), ErrorCode::Invalid, "fifo");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_directory_suffix_cannot_truncate_regular_file() {
         use crate::state::CapabilityProfile;

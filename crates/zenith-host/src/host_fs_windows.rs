@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use std::io;
 use std::sync::Arc;
 
+use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
 use zenith_keystore::fsutil::is_windows_reserved_device_name;
 
 use crate::state::{ReadBudget, ReadReservation};
@@ -44,6 +45,33 @@ pub fn validate_windows_child(name: &str) -> Result<(), String> {
         return Err("name is a reserved Windows device name".into());
     }
     Ok(())
+}
+
+/// Split a guest path or the target of a link into its segments, including `.` and
+/// `..`, and say whether it can only name a directory (`a/`, `a/.`, `..`). Both `/` and
+/// `\` separate. Refuses paths that are not relative and segments that are not plain
+/// names; whether `..` leaves the sandbox is only known while walking.
+fn split_relative_path(path: &str) -> Result<(Vec<String>, bool), ErrorCode> {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    if path.is_empty() {
+        return Err(ErrorCode::NoEntry);
+    }
+    if path.contains('\0') {
+        return Err(ErrorCode::Invalid);
+    }
+    let has_drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if has_drive || path.starts_with(SEPARATORS) {
+        return Err(ErrorCode::NotPermitted);
+    }
+    let is_dots = |s: &str| matches!(s, "." | "..");
+    let segments: Vec<String> =
+        path.split(SEPARATORS).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    if segments.iter().any(|s| !is_dots(s) && validate_windows_child(s).is_err()) {
+        return Err(ErrorCode::Invalid);
+    }
+    let implies_dir =
+        path.ends_with(SEPARATORS) || segments.last().is_some_and(|last| is_dots(last));
+    Ok((segments, implies_dir))
 }
 
 /// Canonical form of an absolute Windows path for comparison: `c:\dir\file` or
@@ -231,27 +259,36 @@ pub(crate) use win32::*;
 
 #[cfg(windows)]
 mod win32 {
+    use std::collections::VecDeque;
     use std::ffi::c_void;
-    use std::fs::{File, OpenOptions};
+    use std::fs::{File, FileType, Metadata, OpenOptions};
     use std::io::Write as _;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
 
+    use wasmtime_wasi::p3::bindings::filesystem::types::{
+        Descriptor, DescriptorFlags, OpenFlags, PathFlags,
+    };
+    use wasmtime_wasi::{FsPerms, OpenMode};
     use windows_sys::Win32::Foundation::{
-        ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-        ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_CANT_ACCESS_FILE, ERROR_CANT_RESOLVE_FILENAME, ERROR_DISK_FULL,
+        ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, ERROR_USER_MAPPED_FILE,
+        ERROR_WRITE_PROTECT, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
         FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, FileRenameInfoEx,
-        FindClose, FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandle,
-        GetFinalPathNameByHandleW, SetFileInformationByHandle, VOLUME_NAME_DOS,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo, FileRenameInfo,
+        FileRenameInfoEx, FindClose, FindFirstFileNameW, FindNextFileNameW,
+        GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+        SetFileInformationByHandle, VOLUME_NAME_DOS,
     };
 
     use super::*;
+    use crate::state::{dir_descriptor, file_descriptor};
 
     /// Longest path Win32 can return, in UTF-16 units including the NUL.
     const MAX_WIDE_PATH: usize = 32_768;
@@ -563,11 +600,10 @@ mod win32 {
         let pinned = pin_dir(parent).map_err(|e| e.to_string())?;
         verify_dir_handle_not_protected_windows(&pinned, protected_dirs)?;
         let dir = final_path_by_handle(&pinned)?;
-        let child = |name: &str| format!("{}\\{name}", dir.trim_end_matches('\\'));
 
-        let target = child(name);
+        let target = child_path(&dir, name);
         let suffix = zenith_keystore::fsutil::next_tmp_suffix();
-        let tmp = child(&format!(".{name}.zenith-tmp-{suffix}"));
+        let tmp = child_path(&dir, &format!(".{name}.zenith-tmp-{suffix}"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -619,6 +655,12 @@ mod win32 {
         verify_handle_not_protected(&file, false, protected_dirs)
     }
 
+    /// The path of `name` in the directory with real path `dir`, which ends in `\` only for
+    /// the root of a volume.
+    fn child_path(dir: &str, name: &str) -> String {
+        format!("{}\\{name}", dir.trim_end_matches('\\'))
+    }
+
     /// Fail unless `file` is directly inside the directory with real path `dir`.
     fn check_parent(file: &File, dir: &str) -> io::Result<()> {
         let path = final_path_by_handle(file).map_err(io::Error::other)?;
@@ -640,7 +682,7 @@ mod win32 {
         validate_windows_child(name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let dir = final_path_by_handle(dir).map_err(io::Error::other)?;
-        let path = format!("{}\\{name}", dir.trim_end_matches('\\'));
+        let path = child_path(&dir, name);
 
         // BACKUP_SEMANTICS lets directories open too, for the clearer error below.
         let file = OpenOptions::new()
@@ -671,6 +713,247 @@ mod win32 {
         }
         check_parent(&file, &dir)?;
         Ok(file)
+    }
+
+    /// The WASI error for a failed open: Wasmtime's own mapping, plus what that would
+    /// report as a plain I/O error.
+    fn error_code(e: io::Error) -> ErrorCode {
+        match e.raw_os_error().map(|c| c as u32) {
+            // A reparse point that no driver handles, such as a socket.
+            Some(ERROR_CANT_ACCESS_FILE) => ErrorCode::Invalid,
+            Some(ERROR_CANT_RESOLVE_FILENAME) => ErrorCode::Loop,
+            Some(ERROR_FILENAME_EXCED_RANGE) => ErrorCode::NameTooLong,
+            Some(ERROR_WRITE_PROTECT) => ErrorCode::ReadOnly,
+            Some(ERROR_DISK_FULL) => ErrorCode::InsufficientSpace,
+            Some(ERROR_USER_MAPPED_FILE) => ErrorCode::Busy,
+            _ if e.kind() == io::ErrorKind::NotADirectory => ErrorCode::NotDirectory,
+            _ => ErrorCode::from(e),
+        }
+    }
+
+    /// Whether `file` is on a disk or network share, not a device, pipe or socket.
+    fn is_on_disk(file: &File) -> bool {
+        // SAFETY: the handle is live.
+        unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+    }
+
+    /// A directory on the way of [`open_at_sandboxed_windows`]. While this exists, nobody
+    /// can move, delete or replace the directory, so `path` keeps naming it.
+    struct PinnedDir {
+        dir: File,
+        /// The real path.
+        path: String,
+    }
+
+    impl PinnedDir {
+        /// Pin the directory that `base_dir` has open.
+        fn base(base_dir: &File) -> Result<Self, ErrorCode> {
+            let path = final_path_by_handle(base_dir).map_err(|_| ErrorCode::Access)?;
+            let dir = pin_dir(Path::new(&path)).map_err(error_code)?;
+            // Something else may have been at `path` by the time it was opened. If both
+            // handles have that path now that it is pinned, they are one directory.
+            let is_there = |file| final_path_by_handle(file).is_ok_and(|p| p == path);
+            if !is_there(&dir) || !is_there(base_dir) {
+                return Err(ErrorCode::Access);
+            }
+            Ok(Self { dir, path })
+        }
+
+        /// Pin the directory `name` in this one.
+        fn enter(&self, name: &str) -> Result<Self, ErrorCode> {
+            // This would follow a link swapped in since the caller looked, hence the check.
+            let dir = pin_dir(Path::new(&child_path(&self.path, name))).map_err(error_code)?;
+            check_parent(&dir, &self.path).map_err(|_| ErrorCode::Access)?;
+            let path = final_path_by_handle(&dir).map_err(|_| ErrorCode::Access)?;
+            Ok(Self { dir, path })
+        }
+
+        /// Open this directory for a guest, with a handle that does not pin it.
+        fn open_for_guest(&self, protected_dirs: &[PathBuf]) -> Result<File, ErrorCode> {
+            let dir = open_dir_windows(Path::new(&self.path)).map_err(error_code)?;
+            let is_this = final_path_by_handle(&dir).is_ok_and(|p| p == self.path);
+            if !is_this || !is_on_disk(&dir) {
+                return Err(ErrorCode::Access);
+            }
+            verify_handle_not_protected(&dir, true, protected_dirs)
+                .map_err(|_| ErrorCode::Access)?;
+            Ok(dir)
+        }
+
+        /// Open the regular file `name` in this directory for a guest, never through a link
+        /// and never truncating it. `options` say whether to read and write.
+        fn open_file_for_guest(
+            &self,
+            name: &str,
+            options: &OpenOptions,
+            create: bool,
+            exclusive: bool,
+            protected_dirs: &[PathBuf],
+        ) -> Result<File, ErrorCode> {
+            if create {
+                // Checking the file alone would be too late: it would exist by then.
+                verify_dir_handle_not_protected_windows(&self.dir, protected_dirs)
+                    .map_err(|_| ErrorCode::Access)?;
+            }
+            let path = child_path(&self.path, name);
+            let mut file = options
+                .clone()
+                .create(create && !exclusive)
+                .create_new(create && exclusive)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(error_code)?;
+            let meta = self.check_regular_file(&file)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                // Contents from a filter driver, as in `open_child_file_windows`.
+                file = options.open(&path).map_err(error_code)?;
+                self.check_regular_file(&file)?;
+            }
+            verify_handle_not_protected(&file, false, protected_dirs)
+                .map_err(|_| ErrorCode::Access)?;
+            Ok(file)
+        }
+
+        /// Fail unless `file` is a regular file directly in this directory.
+        fn check_regular_file(&self, file: &File) -> Result<Metadata, ErrorCode> {
+            if !is_on_disk(file) {
+                return Err(ErrorCode::Invalid);
+            }
+            let meta = file.metadata().map_err(error_code)?;
+            if meta.file_type().is_symlink() {
+                return Err(ErrorCode::Loop);
+            }
+            if meta.is_dir() {
+                return Err(ErrorCode::IsDirectory);
+            }
+            if !meta.is_file() {
+                return Err(ErrorCode::Invalid);
+            }
+            check_parent(file, &self.path).map_err(|_| ErrorCode::Access)?;
+            Ok(meta)
+        }
+    }
+
+    /// What `path` names, links not followed, or `None` if there is nothing.
+    fn entry_type(path: &str) -> Result<Option<FileType>, ErrorCode> {
+        match open_for_attributes(path).and_then(|entry| entry.metadata()) {
+            Ok(meta) => Ok(Some(meta.file_type())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(error_code(e)),
+        }
+    }
+
+    /// `open_at_sandboxed` on Windows, with the same results as `open_at_sandboxed_unix`.
+    ///
+    /// Win32 has no `openat`, so this walks `path` one segment at a time, by the real path
+    /// of a directory that stays pinned meanwhile. Win32 itself never follows a link here:
+    /// relative targets are walked like the rest of the path, others are refused, and that
+    /// includes every junction. What a guest gets is checked through its open handle, and
+    /// only then truncated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_at_sandboxed_windows(
+        base_dir: &File,
+        path: &str,
+        path_flags: PathFlags,
+        open_flags: OpenFlags,
+        flags: DescriptorFlags,
+        perms: FsPerms,
+        open_mode: OpenMode,
+        protected_dirs: &[PathBuf],
+    ) -> Result<Descriptor, ErrorCode> {
+        const MAX_LINKS: usize = 40;
+
+        let (segments, mut implies_dir) = split_relative_path(path)?;
+        let mut segments = VecDeque::from(segments);
+        implies_dir |= open_flags.contains(OpenFlags::DIRECTORY);
+
+        let create = open_flags.contains(OpenFlags::CREATE);
+        let exclusive = open_flags.contains(OpenFlags::EXCLUSIVE);
+        let truncate = open_flags.contains(OpenFlags::TRUNCATE);
+        let write = flags.contains(DescriptorFlags::WRITE);
+        let read = flags.contains(DescriptorFlags::READ) || !write;
+        let modifies = create || truncate || write;
+
+        let mut cur = PinnedDir::base(base_dir)?;
+        let mut above: Vec<PinnedDir> = Vec::new();
+        let mut links = 0usize;
+
+        while let Some(segment) = segments.pop_front() {
+            let is_last = segments.is_empty();
+            if segment == "." || segment == ".." {
+                if segment == ".." {
+                    cur = above.pop().ok_or(ErrorCode::NotPermitted)?;
+                }
+                if !is_last {
+                    continue;
+                }
+                if modifies || exclusive {
+                    return Err(ErrorCode::IsDirectory);
+                }
+                let dir = cur.open_for_guest(protected_dirs)?;
+                return Ok(dir_descriptor(dir, perms, open_mode));
+            }
+            if is_last && implies_dir && (modifies || exclusive) {
+                return Err(ErrorCode::NotDirectory);
+            }
+
+            let child = child_path(&cur.path, &segment);
+            let entry = entry_type(&child)?;
+            if is_last && create && exclusive && entry.is_some() {
+                return Err(ErrorCode::Exist);
+            }
+            if entry.is_some_and(|t| t.is_symlink()) {
+                if is_last && !path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
+                    return Err(if implies_dir { ErrorCode::NotDirectory } else { ErrorCode::Loop });
+                }
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(ErrorCode::Loop);
+                }
+                let target = std::fs::read_link(&child).map_err(error_code)?;
+                let target = target.to_str().ok_or(ErrorCode::IllegalByteSequence)?;
+                let (target, target_implies_dir) = split_relative_path(target)?;
+                implies_dir |= is_last && target_implies_dir;
+                for s in target.into_iter().rev() {
+                    segments.push_front(s);
+                }
+                continue;
+            }
+
+            let is_dir = entry.is_some_and(|t| t.is_dir());
+            if !is_last {
+                match entry {
+                    None => return Err(ErrorCode::NoEntry),
+                    Some(_) if !is_dir => return Err(ErrorCode::NotDirectory),
+                    Some(_) => {}
+                }
+                let next = cur.enter(&segment)?;
+                above.push(std::mem::replace(&mut cur, next));
+                continue;
+            }
+            if is_dir {
+                if modifies {
+                    return Err(ErrorCode::IsDirectory);
+                }
+                let dir = cur.enter(&segment)?.open_for_guest(protected_dirs)?;
+                return Ok(dir_descriptor(dir, perms, open_mode));
+            }
+            if entry.is_none() && !create {
+                return Err(ErrorCode::NoEntry);
+            }
+            if implies_dir {
+                return Err(ErrorCode::NotDirectory);
+            }
+            let mut options = OpenOptions::new();
+            options.read(read).write(modifies);
+            let file =
+                cur.open_file_for_guest(&segment, &options, create, exclusive, protected_dirs)?;
+            if truncate {
+                file.set_len(0).map_err(error_code)?;
+            }
+            return Ok(file_descriptor(file, perms, open_mode));
+        }
+        Err(ErrorCode::NoEntry)
     }
 
     pub(crate) fn list_dir_windows(
@@ -749,6 +1032,45 @@ mod tests {
         }
         assert!(validate_windows_child("Aux.").is_err());
         assert!(validate_windows_child("com1.tar.gz").is_err());
+    }
+
+    #[test]
+    fn relative_paths_split_into_segments() {
+        for (path, segments, implies_dir) in [
+            ("a", &["a"][..], false),
+            (r"a/b\c.txt", &["a", "b", "c.txt"], false),
+            ("a//b", &["a", "b"], false),
+            ("./a/../b", &[".", "a", "..", "b"], false),
+            ("a/", &["a"], true),
+            (r"a\", &["a"], true),
+            ("a/.", &["a", "."], true),
+            (r"a\..", &["a", ".."], true),
+            (".", &["."], true),
+            ("..", &[".."], true),
+            ("..a", &["..a"], false),
+        ] {
+            let (got, got_implies_dir) = split_relative_path(path).unwrap();
+            assert_eq!(got, segments, "{path}");
+            assert_eq!(got_implies_dir, implies_dir, "{path}");
+        }
+    }
+
+    #[test]
+    fn paths_that_are_not_relative_names_do_not_split() {
+        assert!(matches!(split_relative_path(""), Err(ErrorCode::NoEntry)));
+        for path in [
+            "/", "/a", r"\", r"\a", r"\\server\share\a", r"\\?\C:\a", r"\\.\pipe\x", r"\??\C:\a", "C:",
+            r"C:\a", "c:/a", "C:a", "a:stream",
+        ] {
+            assert!(matches!(split_relative_path(path), Err(ErrorCode::NotPermitted)), "{path}");
+        }
+        for path in [
+            "a\0", "/a\0", "ab:stream", "file.txt:stream", "file.txt::$DATA", "::$DATA",
+            "sub/file.txt:stream", "sub/C:/a", "NUL", "sub/con.txt", "a.", "a /b", ".../a", "a*",
+            "a?b/..",
+        ] {
+            assert!(matches!(split_relative_path(path), Err(ErrorCode::Invalid)), "{path:?}");
+        }
     }
 
     #[test]
@@ -930,6 +1252,11 @@ mod tests {
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
 
+        use wasmtime_wasi::p3::bindings::filesystem::types::{
+            Descriptor, DescriptorFlags, OpenFlags, PathFlags,
+        };
+        use wasmtime_wasi::{FsPerms, OpenMode};
+
         use super::*;
 
         struct Tmp(PathBuf);
@@ -1081,6 +1408,180 @@ mod tests {
             fs::hard_link(data.join("keys/cache.hmac"), &link).unwrap();
             let linked = File::open(&link).unwrap();
             assert!(verify_handle_not_protected(&linked, false, &dirs).is_err());
+        }
+
+        fn open_at(
+            base: &File,
+            path: &str,
+            path_flags: PathFlags,
+            open_flags: OpenFlags,
+            flags: DescriptorFlags,
+            protected_dirs: &[PathBuf],
+        ) -> Result<Descriptor, ErrorCode> {
+            let mode = OpenMode::READ | OpenMode::WRITE;
+            let perms = FsPerms::ReadWrite;
+            open_at_sandboxed_windows(
+                base, path, path_flags, open_flags, flags, perms, mode, protected_dirs,
+            )
+        }
+
+        fn read_at(base: &File, path: &str) -> Result<String, ErrorCode> {
+            let (follow, none) = (PathFlags::SYMLINK_FOLLOW, OpenFlags::empty());
+            match open_at(base, path, follow, none, DescriptorFlags::READ, &[])? {
+                Descriptor::File(f) => Ok(io::read_to_string(&*f.file).unwrap()),
+                Descriptor::Dir(_) => Ok("<dir>".into()),
+            }
+        }
+
+        /// Whether links can be made here. That needs Developer Mode or elevation, which CI
+        /// has: a test must not pass there without testing anything.
+        fn made(link: io::Result<()>) -> bool {
+            if let Err(e) = &link {
+                assert!(std::env::var_os("CI").is_none(), "cannot create a link: {e}");
+                eprintln!("skipped: cannot create a link: {e}");
+            }
+            link.is_ok()
+        }
+
+        #[test]
+        fn open_at_takes_windows_paths_but_only_relative_ones() {
+            let t = Tmp::new("at-paths");
+            fs::create_dir(t.0.join("sub")).unwrap();
+            fs::write(t.0.join("sub/a.txt"), b"a").unwrap();
+            let base = open_dir(&t.0);
+            for path in [r"sub\a.txt", r"sub/..\SUB\A.TXT", r".\sub\.\a.txt"] {
+                assert_eq!(read_at(&base, path).unwrap(), "a", "{path}");
+            }
+            for path in ["sub\\", r"sub\.", r"sub\.."] {
+                assert_eq!(read_at(&base, path).unwrap(), "<dir>", "{path}");
+            }
+            assert!(matches!(read_at(&base, r"sub\a.txt\"), Err(ErrorCode::NotDirectory)));
+
+            let absolute = t.0.join(r"sub\a.txt");
+            let real = fs::canonicalize(&absolute).unwrap();
+            for path in [
+                absolute.to_str().unwrap(), real.to_str().unwrap(), "C:", "C:sub", r"\sub\a.txt",
+                r"\\localhost\C$", r"\\.\pipe\x", r"..\x", r"sub\..\..\x",
+            ] {
+                assert!(matches!(read_at(&base, path), Err(ErrorCode::NotPermitted)), "{path}");
+            }
+            for path in ["NUL", r"sub\con.txt", r"sub\a.txt:s", r"sub\a.txt::$DATA", r"sub.\a.txt"] {
+                assert!(matches!(read_at(&base, path), Err(ErrorCode::Invalid)), "{path}");
+                let (follow, create) = (PathFlags::SYMLINK_FOLLOW, OpenFlags::CREATE);
+                let made = open_at(&base, path, follow, create, DescriptorFlags::WRITE, &[]);
+                assert!(matches!(made, Err(ErrorCode::Invalid)), "create {path}");
+            }
+            assert_eq!(names(&t.0.join("sub")), ["a.txt"]);
+        }
+
+        #[test]
+        fn open_at_does_not_keep_directories_pinned() {
+            let t = Tmp::new("at-unpinned");
+            fs::create_dir_all(t.0.join("a/b")).unwrap();
+            let base = open_dir(&t.0);
+            let (follow, none) = (PathFlags::SYMLINK_FOLLOW, OpenFlags::empty());
+            let dir = open_at(&base, "a/b", follow, none, DescriptorFlags::READ, &[]).unwrap();
+            fs::rename(t.0.join("a/b"), t.0.join("a/c")).unwrap();
+            drop(dir);
+            assert!(matches!(read_at(&base, "a/b"), Err(ErrorCode::NoEntry)));
+        }
+
+        #[test]
+        fn open_at_resolves_symlinks_only_below_the_base() {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+
+            let t = Tmp::new("at-links");
+            let base_path = t.0.join("base");
+            fs::create_dir_all(base_path.join("sub")).unwrap();
+            fs::write(t.0.join("outside.txt"), b"outside").unwrap();
+            fs::write(base_path.join("ok.txt"), b"ok").unwrap();
+            fs::write(base_path.join("sub/note.txt"), b"note").unwrap();
+            let file_link = |target: &str, name: &str| symlink_file(target, base_path.join(name));
+            let dir_link = |target: &str, name: &str| symlink_dir(target, base_path.join(name));
+            if !made(file_link(r"sub\note.txt", "file")) {
+                return;
+            }
+            dir_link("sub", "dir").unwrap();
+            file_link(r"..\ok.txt", r"sub\up").unwrap();
+            file_link(r"..\outside.txt", "escape").unwrap();
+            dir_link("..", "escape-dir").unwrap();
+            file_link(t.0.join("outside.txt").to_str().unwrap(), "absolute").unwrap();
+            file_link(base_path.join("ok.txt").to_str().unwrap(), "absolute-inside").unwrap();
+            file_link("loop-b", "loop-a").unwrap();
+            file_link("loop-a", "loop-b").unwrap();
+            file_link("created.txt", "dangling").unwrap();
+            file_link(r"..\created.txt", "dangling-escape").unwrap();
+            let base = open_dir(&base_path);
+
+            assert_eq!(read_at(&base, "file").unwrap(), "note");
+            assert_eq!(read_at(&base, "dir").unwrap(), "<dir>");
+            assert_eq!(read_at(&base, "dir/").unwrap(), "<dir>");
+            assert_eq!(read_at(&base, "dir/note.txt").unwrap(), "note");
+            assert_eq!(read_at(&base, "dir/up").unwrap(), "ok");
+            for path in [
+                "escape", "escape-dir", "escape-dir/outside.txt", "absolute", "absolute-inside",
+                "dangling-escape",
+            ] {
+                assert!(matches!(read_at(&base, path), Err(ErrorCode::NotPermitted)), "{path}");
+            }
+            assert!(matches!(read_at(&base, "loop-a"), Err(ErrorCode::Loop)));
+            assert!(matches!(read_at(&base, "loop-a/x"), Err(ErrorCode::Loop)));
+            assert!(matches!(read_at(&base, "file/"), Err(ErrorCode::NotDirectory)));
+
+            let rw = DescriptorFlags::READ | DescriptorFlags::WRITE;
+            let (follow, stay) = (PathFlags::SYMLINK_FOLLOW, PathFlags::empty());
+            let (create, truncate) = (OpenFlags::CREATE, OpenFlags::TRUNCATE);
+            for (path, open_flags) in [("file", OpenFlags::empty()), ("file", truncate), ("dangling", create)] {
+                let opened = open_at(&base, path, stay, open_flags, rw, &[]);
+                assert!(matches!(opened, Err(ErrorCode::Loop)), "unfollowed {path}");
+            }
+            let opened = open_at(&base, "dir/up", stay, OpenFlags::empty(), rw, &[]);
+            assert!(matches!(opened, Err(ErrorCode::Loop)));
+            assert!(open_at(&base, "dir/note.txt", stay, OpenFlags::empty(), rw, &[]).is_ok());
+
+            let exclusive = create | OpenFlags::EXCLUSIVE;
+            let opened = open_at(&base, "dangling", follow, exclusive, rw, &[]);
+            assert!(matches!(opened, Err(ErrorCode::Exist)));
+            assert!(open_at(&base, "dangling-escape", follow, create, rw, &[]).is_err());
+            assert!(!t.0.join("created.txt").exists() && !base_path.join("created.txt").exists());
+            assert!(open_at(&base, "dangling", follow, create, rw, &[]).is_ok());
+            assert!(base_path.join("created.txt").exists());
+
+            // Truncates the target; the link stays a link.
+            assert!(open_at(&base, "file", follow, truncate, rw, &[]).is_ok());
+            assert_eq!(fs::read(base_path.join("sub/note.txt")).unwrap(), b"");
+            assert!(fs::symlink_metadata(base_path.join("file")).unwrap().is_symlink());
+            assert_eq!(fs::read(t.0.join("outside.txt")).unwrap(), b"outside");
+        }
+
+        /// The targets of junctions are always absolute.
+        #[test]
+        fn open_at_refuses_junctions() {
+            let t = Tmp::new("at-junction");
+            let base_path = t.0.join("base");
+            fs::create_dir_all(base_path.join("sub")).unwrap();
+            fs::write(base_path.join("sub/a.txt"), b"a").unwrap();
+            let junction = base_path.join("junction");
+            // Creating one needs no privilege, but std cannot do it yet.
+            let mklink = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&junction, &base_path.join("sub")])
+                .output();
+            let link = mklink.and_then(|out| match fs::symlink_metadata(&junction) {
+                Ok(meta) if meta.is_symlink() => Ok(()),
+                _ => Err(io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())),
+            });
+            if !made(link) {
+                return;
+            }
+            let base = open_dir(&base_path);
+            for path in ["junction", "junction/", "junction/a.txt", "junction/new/a.txt"] {
+                assert!(matches!(read_at(&base, path), Err(ErrorCode::NotPermitted)), "{path}");
+            }
+            let (follow, create) = (PathFlags::SYMLINK_FOLLOW, OpenFlags::CREATE);
+            let new = open_at(&base, "junction/new", follow, create, DescriptorFlags::WRITE, &[]);
+            assert!(matches!(new, Err(ErrorCode::NotPermitted)));
+            assert_eq!(names(&base_path.join("sub")), ["a.txt"]);
         }
 
         #[test]

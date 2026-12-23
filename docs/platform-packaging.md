@@ -361,6 +361,9 @@ compile-time assertion guards the rule.
   hard links, every name is checked.
 - **`open-child`** refuses symlinks and junctions, and checks that the opened file is in the directory.
   Files backed by a filter driver (OneDrive, deduplication) are allowed.
+- **WASI `open-at`** walks the path one directory at a time and keeps each from being moved until the
+  open is done. Relative symlinks that stay below the starting directory are followed. Absolute ones are
+  refused, and so are all junctions, whose targets are always absolute.
 
 Limits: `\\server\C$\...` is recognized as a local path, but another network share that exposes the
 profile folder is not. Windows cannot list the hard links of a file on a network share, so a file there
