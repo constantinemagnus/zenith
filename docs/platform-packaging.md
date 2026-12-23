@@ -25,7 +25,7 @@ Windows machine.**
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs for pull requests, pushes to `main`,
 and manual starts (`workflow_dispatch`). Pushing another branch does not start it. It uses
-`ubuntu-24.04`, `macos-latest` and `windows-latest`. Linux packs `examples/m2a-smoke` once; all three then install those exact bytes
+`ubuntu-24.04`, `macos-15` and `windows-latest`. Linux packs `examples/m2a-smoke` once; all three then install those exact bytes
 (compared by SHA-256), run `zenith-host --check-only`, and run three frames with `--headless`.
 
 A green run will still not cover windows, real GPU drivers, clipboard, file dialogs, Finder, the Dock,
