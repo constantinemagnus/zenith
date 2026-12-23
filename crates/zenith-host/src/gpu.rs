@@ -811,10 +811,14 @@ pub fn read_buffer(
     }
     let id = **buffer.id;
     let map_lock = buffer.map_lock;
+    // wgpu-core may run the callback inside `buffer_map_async`: on a rejection, and on success if
+    // the device has no queue left. `finish` takes `map_lock`, so until the lock is released the
+    // callback only parks its result here (`Some`); afterwards (`None`) it finishes by itself.
+    let slot = Arc::new(std::sync::Mutex::new(Some(None)));
+    let callback_slot = Arc::clone(&slot);
     // Register the mapping under `map_lock` so its generation strictly orders against
-    // any concurrent or subsequent `unmap`/`destroy`/`map-async`. Immediate rejections
-    // invoke `Readback::finish(Err(_))` synchronously without taking `map_lock`, and must not
-    // change the generation: another readback of this buffer may still be in flight.
+    // any concurrent or subsequent `unmap`/`destroy`/`map-async`. A rejection must not change
+    // the generation: another readback of this buffer may still be in flight.
     let pending = {
         let mut map_gen = map_lock.lock().unwrap();
         let generation = map_gen.wrapping_add(1);
@@ -830,7 +834,13 @@ pub fn read_buffer(
         };
         let op = wgpu_core::resource::BufferMapOperation {
             host: wgpu_core::device::HostMap::Read,
-            callback: Some(Box::new(move |mapped| readback.finish(mapped))),
+            callback: Some(Box::new(move |mapped| {
+                if let Some(early) = &mut *callback_slot.lock().unwrap() {
+                    *early = Some((readback, mapped));
+                    return;
+                }
+                readback.finish(mapped);
+            })),
         };
         let accepted = global.buffer_map_async(id, offset, Some(size), op).is_ok();
         if accepted {
@@ -838,6 +848,10 @@ pub fn read_buffer(
         }
         accepted
     };
+    let early = slot.lock().unwrap().take().flatten();
+    if let Some((readback, mapped)) = early {
+        readback.finish(mapped);
+    }
     if pending {
         poll.notify(PollDevicesRequest::new());
         // Non-blocking; completes right away when nothing is in flight (always on noop).
@@ -1208,6 +1222,38 @@ mod tests {
         assert!(matches!(&done[0], (2, Err(e)) if e.starts_with("map_async: ")), "{done:?}");
         assert_eq!(done[1], (1, Ok(vec![0; 16])), "{done:?}");
         assert_eq!(done[2], (3, Ok(vec![0; 16])), "the buffer was left mapped");
+    }
+
+    /// Without a queue (the guest dropped its own device and queue), wgpu-core calls the map
+    /// callback before `buffer_map_async` returns. The read must still complete.
+    #[test]
+    fn read_completes_on_a_buffer_with_no_queue() {
+        let Harness { _rt, gpu, _poll, mut st } = harness(); // reverse drop order: st first
+        let (device, queue) = request_device(&gpu.global, gpu.adapter).unwrap();
+        let guest = HostGpu::new(&gpu.global, gpu.adapter, device, queue);
+        let dev = st.table.push(guest.device()).unwrap();
+        let usage = webgpu::GpuBufferUsage::COPY_DST | webgpu::GpuBufferUsage::MAP_READ;
+        let buf = create_buffer(&mut st, &dev, 64, usage);
+        let BufferInfo { id, map_lock, size, usage } = host::buffer_info(&st.table, &buf).unwrap();
+        gpu.global.queue_drop(queue);
+        gpu.global.device_drop(device);
+
+        let budget = Arc::clone(&st.services.blob_budget);
+        let global = Arc::clone(&gpu.global);
+        let (tx, rx) = mpsc::channel();
+        // On its own thread: a deadlock must fail the test, not hang it.
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let buffer = BufferInfo { id: Arc::clone(&id), map_lock: Arc::clone(&map_lock), size, usage };
+                let tx = tx.clone();
+                let done = move |r: Result<HostBlob, String>| tx.send(r.map(|b| b.data.to_vec())).unwrap();
+                read_buffer(&global, &|_: PollDevicesRequest| {}, &budget, buffer, 0, 16, Box::new(done));
+            }
+        });
+        for _ in 0..2 {
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the read never completed");
+            assert_eq!(r, Ok(vec![0; 16]));
+        }
     }
 
     #[test]
