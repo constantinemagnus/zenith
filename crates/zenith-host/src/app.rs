@@ -20,7 +20,8 @@ use winit::window::{Window, WindowId};
 use crate::bindings::exports::zenith::desktop::app::Action;
 use crate::bindings::zenith::desktop::shell::InputEvent;
 use crate::driver::{
-    FrameTimes, IdleProbe, Opts, Session, inject_smoke_events, peak_rss_kib, start_session,
+    ComponentPreload, FrameTimes, IdleProbe, Opts, Session, inject_smoke_events, peak_rss_kib,
+    start_session_with,
 };
 use crate::gpu::{FrameOutcome, Gpu};
 use crate::host_fs::open_user_file_async;
@@ -93,6 +94,9 @@ impl App {
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        // Overlap `.cwasm` load/verify/deserialize with window creation and
+        // GPU/swapchain initialization; neither side depends on the other.
+        let preload = ComponentPreload::spawn(&self.opts);
         let attrs = Window::default_attributes()
             .with_title("zenith")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
@@ -117,7 +121,14 @@ impl App {
             gpu.height,
             gpu.scale_factor
         );
-        let mut s = start_session(&self.opts, Arc::clone(&self.signal), Some(Arc::clone(&window)), &gpu)?;
+        let loaded = preload.join(&self.opts)?;
+        let mut s = start_session_with(
+            &self.opts,
+            loaded,
+            Arc::clone(&self.signal),
+            Some(Arc::clone(&window)),
+            &gpu,
+        )?;
         s.runner.call(HostMsg::Init)?;
         startup::mark(Phase::InitDone);
         let mut queue = InputQueue::default();
@@ -367,12 +378,11 @@ impl ApplicationHandler<HostWake> for App {
             // args, or the native portal file picker.
             WindowEvent::DroppedFile(path) => {
                 end_idle(live, "drop");
-                let protected = Arc::new(crate::meta::protected_zenith_dirs());
                 open_user_file_async(
                     &live.s.services,
                     path.clone(),
-                    self.opts.profile.grants_parent_dir(),
-                    protected,
+                    live.s.profile.profile.grants_parent_dir(),
+                    Arc::clone(&live.s.profile.protected_dirs),
                 );
             }
             other => {

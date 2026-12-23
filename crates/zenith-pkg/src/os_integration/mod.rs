@@ -269,14 +269,19 @@ impl GlueRollback {
                 }
                 Ok(_) => {
                     let file = open_regular_nofollow_read(&path)?;
+                    let file_meta = file.metadata()?;
                     #[cfg(unix)]
                     let mode = {
                         use std::os::unix::fs::PermissionsExt;
-                        Some(file.metadata()?.permissions().mode() & 0o777)
+                        Some(file_meta.permissions().mode() & 0o777)
                     };
                     #[cfg(not(unix))]
                     let mode = None;
-                    let mut bytes = Vec::new();
+                    let cap = usize::try_from(
+                        file_meta.len().min(MAX_SINGLE_FILE_BYTES).saturating_add(1),
+                    )
+                    .unwrap_or(0);
+                    let mut bytes = Vec::with_capacity(cap);
                     file.take(MAX_SINGLE_FILE_BYTES + 1).read_to_end(&mut bytes)?;
                     if bytes.len() as u64 > MAX_SINGLE_FILE_BYTES {
                         return Err(PkgError::LimitExceeded(format!(
@@ -524,7 +529,11 @@ pub fn format_launcher_script(spec: &AppIntegrationSpec) -> String {
 
 pub(crate) fn file_has_ownership_marker(path: &Path, app_id: &str) -> Result<bool> {
     let file = open_regular_nofollow_read(path)?;
-    let mut buf = Vec::new();
+    let cap = file
+        .metadata()
+        .map(|m| usize::try_from(m.len().min(MAX_MARKER_READ_BYTES).saturating_add(1)).unwrap_or(0))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
     file.take(MAX_MARKER_READ_BYTES).read_to_end(&mut buf)?;
     let Ok(text) = std::str::from_utf8(&buf) else {
         return Ok(false);
@@ -535,8 +544,12 @@ pub(crate) fn file_has_ownership_marker(path: &Path, app_id: &str) -> Result<boo
 
 pub(crate) fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = open_regular_nofollow_read(path)?;
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf)?;
+    let cap = file
+        .metadata()
+        .map(|m| usize::try_from(m.len().min(limit).saturating_add(1)).unwrap_or(0))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         return Err(PkgError::LimitExceeded(format!(
             "file `{}` exceeds limit of {limit} bytes",
