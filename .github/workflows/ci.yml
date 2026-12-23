@@ -15,7 +15,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: "1.100.1"
   WASM_TOOLS_VERSION: "1.263.0"
   # Never touch an OS keyring (docs/decisions.md, DEC-018). Quoted: a bare `off` is a YAML boolean.
   ZENITH_KEYRING: "off"
@@ -39,18 +38,34 @@ jobs:
         with:
           persist-credentials: false
 
+      # Installs the toolchain, components and target that rust-toolchain.toml declares.
       - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-wasip3 --no-self-update
-          rustup default "$RUST_VERSION"
+        run: rustup toolchain install --no-self-update && rustc -vV
 
-      # As in the test job below. The example is a workspace of its own, with its own target directory.
+      # As in the test job below. Each guest and example crate is a workspace of its own, with its own
+      # target directory.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             .
+            guest/zenith-sdk
+            guest/zenith-wgpu
+            guest/zenith-egui
             examples/m2a-smoke
+            examples/hud-demo
+            examples/worker-demo
           cache-bin: "false"
+
+      # The root workspace excludes these crates, so nothing else notices when they no longer match
+      # wit/ or the SDK.
+      - name: Check guest and example crates
+        run: |
+          for dir in guest/zenith-sdk guest/zenith-wgpu guest/zenith-egui \
+              examples/m2a-smoke examples/hud-demo examples/worker-demo; do
+            echo "::group::$dir"
+            (cd "$dir" && cargo check --locked --target wasm32-wasip3)
+            echo "::endgroup::"
+          done
 
       - name: Build zenith
         run: cargo build --locked -p zenith-cli
@@ -135,11 +150,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential dbus gnome-keyring fonts-dejavu-core
 
+      # Installs the toolchain, components and target that rust-toolchain.toml declares.
       - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
-          rustup default "$RUST_VERSION"
-          rustc -vV
+        run: rustup toolchain install --no-self-update && rustc -vV
 
       # After the toolchain, which is part of the key. Caches dependencies only: the workspace crates
       # and the final binaries are always rebuilt, so check-invariants.sh never scans a cached host.
