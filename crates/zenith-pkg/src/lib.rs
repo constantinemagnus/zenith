@@ -10,6 +10,7 @@ pub mod paths;
 pub mod signing;
 pub mod simd_lint;
 pub mod state;
+pub mod zsig;
 
 use std::fmt;
 use std::io;
