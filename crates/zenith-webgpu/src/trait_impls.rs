@@ -3055,13 +3055,18 @@ impl<T: Send> webgpu::HostGpuBufferWithStore<T> for crate::HasWasiWebGpuCtx {
                 })),
             };
             // If wgpu-core rejects the map right away, it also passes the error to the callback, so it's handled below with the rest.
-            // ZENITH-PATCH: serialize map_async against concurrent `read-buffer-to-blob` and bump generation.
+            // ZENITH-PATCH: serialize map_async against concurrent `read-buffer-to-blob`, and bump the
+            // generation only if the map is accepted: a rejected one must not cancel a pending readback.
             let pending = {
                 let mut map_gen = buffer.map_lock.lock().unwrap();
-                *map_gen = map_gen.wrapping_add(1);
-                ctx.instance
+                let accepted = ctx
+                    .instance
                     .buffer_map_async(**buffer.buffer_id, offset, size, op)
-                    .is_ok()
+                    .is_ok();
+                if accepted {
+                    *map_gen = map_gen.wrapping_add(1);
+                }
+                accepted
             };
             if pending {
                 buffer.map_state = webgpu::GpuBufferMapState::Pending;
@@ -4298,6 +4303,57 @@ mod tests {
             map_state(&mut store, read),
             webgpu::GpuBufferMapState::Mapped
         );
+    }
+
+    // ZENITH-PATCH: a rejected map-async must not raise the map generation. A `read-buffer-to-blob`
+    // in flight compares it when its own map completes, and would fail and stay mapped.
+    #[test]
+    fn rejected_map_async_leaves_the_pending_one_alone() {
+        let (instance, device, _queue) = noop_device();
+        // Never polls by itself, so the first map stays pending until the test polls.
+        let mut store = map_async_store(&instance, false);
+        let error_handler = Arc::new(ErrorHandler::default());
+        let usage = wgpu_types::BufferUsages::MAP_READ;
+        let buffer = push_buffer(&mut store, device, &error_handler, usage, false);
+        let map_lock = {
+            let table = &store.data().table;
+            let buffer = table.get(&Resource::<Buffer>::new_borrow(buffer)).unwrap();
+            Arc::clone(&buffer.map_lock)
+        };
+        let generation = || *map_lock.lock().unwrap();
+        const READ: webgpu::GpuMapMode = webgpu::GpuMapMode::READ;
+
+        error_handler.push_scope(webgpu::GpuErrorFilter::Validation);
+        futures::executor::block_on(store.run_concurrent(async |accessor| {
+            let (first, second) = futures::join!(map_async(accessor, buffer, READ), async {
+                assert_eq!(generation(), 1, "the first map was accepted");
+                let second = map_async(accessor, buffer, READ).await;
+                assert_eq!(generation(), 1, "rejected while the first map was pending");
+                instance.poll_all_devices(false).unwrap();
+                second
+            });
+            assert!(first.is_ok(), "{first:?}");
+            assert_map_async_error(second, webgpu::MapAsyncErrorKind::OperationError);
+
+            let mapped = map_async(accessor, buffer, READ).await;
+            assert_map_async_error(mapped, webgpu::MapAsyncErrorKind::OperationError);
+            assert_eq!(generation(), 1, "rejected while the buffer was mapped");
+
+            // Not left mapped: once the guest unmaps, a third map is accepted and completes.
+            accessor.with(|mut access| {
+                let state = access.get();
+                webgpu::HostGpuBuffer::unmap(&mut state.webgpu_ctx(), Resource::new_borrow(buffer))
+                    .unwrap()
+                    .unwrap();
+            });
+            let (third, ()) = futures::join!(map_async(accessor, buffer, READ), async {
+                instance.poll_all_devices(false).unwrap();
+            });
+            assert!(third.is_ok(), "{third:?}");
+        }))
+        .unwrap();
+        assert!(error_handler.pop_scope().unwrap().is_some());
+        assert_eq!(generation(), 3); // first map, unmap, third map
     }
 
     #[test]
