@@ -51,7 +51,7 @@ pub fn validate_windows_child(name: &str) -> Result<(), String> {
 /// `..`, and say whether it can only name a directory (`a/`, `a/.`, `..`). Both `/` and
 /// `\` separate. Refuses paths that are not relative and segments that are not plain
 /// names; whether `..` leaves the sandbox is only known while walking.
-fn split_relative_path(path: &str) -> Result<(Vec<String>, bool), ErrorCode> {
+pub(crate) fn split_relative_path(path: &str) -> Result<(Vec<String>, bool), ErrorCode> {
     const SEPARATORS: [char; 2] = ['/', '\\'];
     if path.is_empty() {
         return Err(ErrorCode::NoEntry);
@@ -843,6 +843,20 @@ mod win32 {
         }
     }
 
+    /// The target of the symlink or junction `name` in `dir`, or `None` if that is not a
+    /// link or absent. `name` must be a valid child name.
+    pub(crate) fn read_child_link_windows(
+        dir: &File,
+        name: &str,
+    ) -> Result<Option<String>, ErrorCode> {
+        let child = child_path(&final_path_by_handle(dir).map_err(|_| ErrorCode::Access)?, name);
+        if !entry_type(&child)?.is_some_and(|t| t.is_symlink()) {
+            return Ok(None);
+        }
+        let target = std::fs::read_link(&child).map_err(error_code)?;
+        target.to_str().map(|t| Some(t.to_string())).ok_or(ErrorCode::IllegalByteSequence)
+    }
+
     /// `open_at_sandboxed` on Windows, with the same results as `open_at_sandboxed_unix`.
     ///
     /// Win32 has no `openat`, so this walks `path` one segment at a time, by the real path
@@ -859,6 +873,7 @@ mod win32 {
         flags: DescriptorFlags,
         perms: FsPerms,
         open_mode: OpenMode,
+        allow_subdirs: bool,
         protected_dirs: &[PathBuf],
     ) -> Result<Descriptor, ErrorCode> {
         const MAX_LINKS: usize = 40;
@@ -892,6 +907,12 @@ mod win32 {
                 }
                 let dir = cur.open_for_guest(protected_dirs)?;
                 return Ok(dir_descriptor(dir, perms, open_mode));
+            }
+            // A name that something follows, or that must be a directory, is a way into a
+            // subdirectory. Refused before looking, so the error does not tell if it
+            // exists. Links get here again with their target's segments.
+            if !allow_subdirs && (!is_last || implies_dir) {
+                return Err(ErrorCode::NotPermitted);
             }
             if is_last && implies_dir && (modifies || exclusive) {
                 return Err(ErrorCode::NotDirectory);
@@ -934,6 +955,9 @@ mod win32 {
             if is_dir {
                 if modifies {
                     return Err(ErrorCode::IsDirectory);
+                }
+                if !allow_subdirs {
+                    return Err(ErrorCode::NotPermitted);
                 }
                 let dir = cur.enter(&segment)?.open_for_guest(protected_dirs)?;
                 return Ok(dir_descriptor(dir, perms, open_mode));
@@ -1070,6 +1094,27 @@ mod tests {
             "a?b/..",
         ] {
             assert!(matches!(split_relative_path(path), Err(ErrorCode::Invalid)), "{path:?}");
+        }
+    }
+
+    /// How a `scoped` app may name something, in Windows spelling.
+    #[test]
+    fn only_direct_entries_can_be_named_without_subdirectory_access() {
+        let entry = |path: &str| {
+            let (segments, implies_dir) = split_relative_path(path)?;
+            crate::host_fs::direct_entry(segments, implies_dir)
+        };
+        for (path, name) in [
+            ("a.txt", "a.txt"), (r".\a.txt", "a.txt"), ("././a.txt", "a.txt"), ("sub", "sub"),
+            (".", "."), (r".\", "."), ("./.", "."), ("..a", "..a"),
+        ] {
+            assert_eq!(entry(path).ok().as_deref(), Some(name), "{path}");
+        }
+        for path in [
+            r"sub\a.txt", "sub/a.txt", r"sub\", r".\sub\", r"sub\.", r"sub\..", r"sub\..\a.txt", "..",
+            r"..\a.txt", r".\..", r"C:\a.txt", r"\a.txt", r"\\server\share\a.txt",
+        ] {
+            assert!(matches!(entry(path), Err(ErrorCode::NotPermitted)), "{path}");
         }
     }
 
@@ -1421,8 +1466,21 @@ mod tests {
             let mode = OpenMode::READ | OpenMode::WRITE;
             let perms = FsPerms::ReadWrite;
             open_at_sandboxed_windows(
-                base, path, path_flags, open_flags, flags, perms, mode, protected_dirs,
+                base, path, path_flags, open_flags, flags, perms, mode, true, protected_dirs,
             )
+        }
+
+        /// Read `path` as an app with the `scoped` profile does.
+        fn scoped_read_at(base: &File, path: &str) -> Result<String, ErrorCode> {
+            let (follow, none) = (PathFlags::SYMLINK_FOLLOW, OpenFlags::empty());
+            let (read, mode) = (DescriptorFlags::READ, OpenMode::READ);
+            let perms = FsPerms::ReadOnly;
+            match open_at_sandboxed_windows(
+                base, path, follow, none, read, perms, mode, false, &[],
+            )? {
+                Descriptor::File(f) => Ok(io::read_to_string(&*f.file).unwrap()),
+                Descriptor::Dir(_) => Ok("<dir>".into()),
+            }
         }
 
         fn read_at(base: &File, path: &str) -> Result<String, ErrorCode> {
@@ -1472,6 +1530,45 @@ mod tests {
                 assert!(matches!(made, Err(ErrorCode::Invalid)), "create {path}");
             }
             assert_eq!(names(&t.0.join("sub")), ["a.txt"]);
+        }
+
+        #[test]
+        fn scoped_open_at_opens_only_direct_siblings() {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+
+            let t = Tmp::new("at-scoped");
+            fs::create_dir(t.0.join("sub")).unwrap();
+            fs::write(t.0.join("sub/note.txt"), b"note").unwrap();
+            fs::write(t.0.join("ok.txt"), b"ok").unwrap();
+            let base = open_dir(&t.0);
+            for path in ["ok.txt", r".\ok.txt", "./OK.TXT"] {
+                assert_eq!(scoped_read_at(&base, path).unwrap(), "ok", "{path}");
+            }
+            for path in [".", r".\"] {
+                assert_eq!(scoped_read_at(&base, path).unwrap(), "<dir>", "{path}");
+            }
+            for path in [
+                "sub", r".\sub", "SUB", r"sub\", "sub/.", r"sub\note.txt", r"sub\..\ok.txt", r"sub\..",
+                "..", r"missing\a", r"ok.txt\",
+            ] {
+                let opened = scoped_read_at(&base, path);
+                assert!(matches!(opened, Err(ErrorCode::NotPermitted)), "{path}");
+            }
+
+            assert_eq!(read_child_link_windows(&base, "ok.txt").ok(), Some(None));
+            assert_eq!(read_child_link_windows(&base, "missing").ok(), Some(None));
+            if !made(symlink_file("ok.txt", t.0.join("to-sibling"))) {
+                return;
+            }
+            symlink_file(r"sub\note.txt", t.0.join("to-nested")).unwrap();
+            symlink_dir("sub", t.0.join("to-sub")).unwrap();
+            assert_eq!(scoped_read_at(&base, "to-sibling").unwrap(), "ok");
+            for path in ["to-nested", "to-sub", r"to-sub\note.txt"] {
+                let opened = scoped_read_at(&base, path);
+                assert!(matches!(opened, Err(ErrorCode::NotPermitted)), "{path}");
+            }
+            let target = read_child_link_windows(&base, "to-nested").ok().flatten();
+            assert_eq!(target.as_deref(), Some(r"sub\note.txt"));
         }
 
         #[test]

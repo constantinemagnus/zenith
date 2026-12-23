@@ -12,7 +12,8 @@ The numbers come from two builds of the Zenith port:
 | `b9ef6bd` (M4.6, newer) | [Size](#size), [Prefetched scrubbing](#prefetched-scrubbing), [Decode](#decode) | results of the M4.6 candela work; raw samples are not in this repository |
 
 `b9ef6bd` decodes PNG much faster, so the *image on screen* startup times below, which open a PNG, do
-not apply to it. Startup has not been measured again.
+not apply to it. The startup table has not been measured again in full, but the warm first frame has:
+see [the note below it](#startup).
 
 **M6b setup:** Ryzen 5 5600X, RTX 3070 (driver 620.85.02), 2560x1440 at 120 Hz, Wayland. Native is the
 packaged `/usr/bin/candela` 0.2.0 (`74aea7a`). Measured on 2026-12-22 with
@@ -34,6 +35,11 @@ Milliseconds from process spawn, opening a 4K PNG. n = 50 warm, 30 evicted, 100 
 | Files evicted, image on screen | 381 / 402 / 404 | 915 / 932 / 935 | < 300, **missed** |
 | Component load + instantiation, warm | – | 28.3 / 36.3 / 39.2 | < 5, **missed** |
 | `m2a-smoke` headless, spawn to exit | – | 47.5 / 50.8 / 51.7 | < 20, **missed** |
+
+**Since then:** [#5](https://github.com/constantinemagnus/zenith/pull/5) loads the `.cwasm` while the
+window and GPU are set up. On the same machine, the warm first frame p50 is now **204.3 ms**, against
+227 ms for `main` just before it and 218.6 ms for native in the same run (n = 15 warm launches). The
+table above and the breakdown below are still the M6b measurements.
 
 Zenith misses all four targets. Where the time goes (p50):
 
@@ -76,7 +82,7 @@ Medians of 3 runs (1200 frames each for pacing). At 120 Hz a frame is 8.33 ms. N
 | Cached `.cwasm`, trimmed (no debug metadata) | 19.74 | `b9ef6bd` (M4.6) |
 | UI guest memory, flat | 7.06 | `b9ef6bd` (M4.6) |
 | Native binary (its shared codec libraries are not counted) | 24.0 | M6b |
-| `zenith-host`, stripped, shared by all apps | 17.3 | M6b |
+| `zenith-host`, stripped, shared by all apps | 17.34 | `v0.1.0-alpha` (17.3 at M6b) |
 
 ## Prefetched scrubbing
 

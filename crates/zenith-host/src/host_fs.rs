@@ -29,7 +29,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use wasmtime::component::{Accessor, HasData, Linker, Resource, ResourceTable};
-use wasmtime_wasi::p3::bindings::filesystem::types as wasi_fs_types;
+use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView};
+use wasmtime_wasi::p3::bindings::filesystem::types::{
+    self as wasi_fs_types, HostDescriptorWithStore,
+};
+use wasmtime_wasi::p3::filesystem::FilesystemResult;
 use wasmtime_wasi::{FsPerms, OpenMode, WasiView};
 
 use crate::bindings::zenith::desktop::host_fs::{
@@ -45,6 +49,8 @@ use crate::state::{
 pub const MAX_DIR_ENTRIES: usize = 100_000;
 /// Maximum total UTF-8 name bytes returned by a single `list-dir` call.
 pub const MAX_DIR_BYTES: usize = 16 << 20;
+/// Links followed for one path before it counts as a loop.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Opaque host path (keeps non-UTF-8 / UNC / drive paths intact).
 #[derive(Clone, Debug)]
@@ -77,6 +83,13 @@ pub fn add_to_linker<T: FsView>(linker: &mut Linker<T>) -> wasmtime::Result<()> 
 /// shadowed by Zenith's self-protecting, sandboxed opener so standard WASI
 /// relative opens enforce the exact same hardlink, ancestor, directory-suffix,
 /// and delayed-truncation invariants as `host-fs`.
+///
+/// `stat-at`, `metadata-hash-at` and `readlink-at` are shadowed too: under a profile
+/// without [`CapabilityProfile::allows_subdir_traversal`] they answer only for the
+/// directory itself and its direct entries. The other `*-at` functions all modify
+/// something, which Wasmtime refuses on the read-only descriptors of those profiles.
+///
+/// [`CapabilityProfile::allows_subdir_traversal`]: crate::state::CapabilityProfile::allows_subdir_traversal
 pub fn add_wasi_p3_to_linker<T: WasiView + FsView>(linker: &mut Linker<T>) -> wasmtime::Result<()> {
     wasmtime_wasi::p3::add_to_linker(linker)?;
     linker.allow_shadowing(true);
@@ -97,10 +110,213 @@ pub fn add_wasi_p3_to_linker<T: WasiView + FsView>(linker: &mut Linker<T>) -> wa
                 })
             },
         )?;
+        inst.func_wrap_concurrent(
+            "[method]descriptor.stat-at",
+            |accessor: &Accessor<T>,
+             (fd, path_flags, path): (Resource<Descriptor>, wasi_fs_types::PathFlags, String)| {
+                Box::pin(async move { confined_stat_at(accessor, fd, path_flags, path).await })
+            },
+        )?;
+        inst.func_wrap_concurrent(
+            "[method]descriptor.metadata-hash-at",
+            |accessor: &Accessor<T>,
+             (fd, path_flags, path): (Resource<Descriptor>, wasi_fs_types::PathFlags, String)| {
+                Box::pin(
+                    async move { confined_metadata_hash_at(accessor, fd, path_flags, path).await },
+                )
+            },
+        )?;
+        inst.func_wrap_concurrent(
+            "[method]descriptor.readlink-at",
+            |accessor: &Accessor<T>, (fd, path): (Resource<Descriptor>, String)| {
+                Box::pin(async move { confined_readlink_at(accessor, fd, path).await })
+            },
+        )?;
         Ok(())
     })();
     linker.allow_shadowing(false);
     res
+}
+
+/// What a WASI function with a `result<T, error-code>` returns to the guest.
+type WasiResult<T> = wasmtime::Result<(Result<T, wasi_fs_types::ErrorCode>,)>;
+
+fn wasi_result<T>(result: FilesystemResult<T>) -> WasiResult<T> {
+    match result {
+        Ok(value) => Ok((Ok(value),)),
+        Err(e) => Ok((Err(e.downcast()?),)), // traps unless it is an `ErrorCode`
+    }
+}
+
+async fn confined_stat_at<T: WasiView + FsView>(
+    accessor: &Accessor<T>,
+    fd: Resource<Descriptor>,
+    path_flags: wasi_fs_types::PathFlags,
+    path: String,
+) -> WasiResult<wasi_fs_types::DescriptorStat> {
+    match confine_at(accessor, &fd, path_flags, path)? {
+        Ok((path_flags, path)) => {
+            let fs = accessor.with_getter::<WasiFilesystem>(T::filesystem);
+            wasi_result(WasiFilesystem::stat_at(&fs, fd, path_flags, path).await)
+        }
+        Err(code) => Ok((Err(code),)),
+    }
+}
+
+async fn confined_metadata_hash_at<T: WasiView + FsView>(
+    accessor: &Accessor<T>,
+    fd: Resource<Descriptor>,
+    path_flags: wasi_fs_types::PathFlags,
+    path: String,
+) -> WasiResult<wasi_fs_types::MetadataHashValue> {
+    match confine_at(accessor, &fd, path_flags, path)? {
+        Ok((path_flags, path)) => {
+            let fs = accessor.with_getter::<WasiFilesystem>(T::filesystem);
+            wasi_result(WasiFilesystem::metadata_hash_at(&fs, fd, path_flags, path).await)
+        }
+        Err(code) => Ok((Err(code),)),
+    }
+}
+
+async fn confined_readlink_at<T: WasiView + FsView>(
+    accessor: &Accessor<T>,
+    fd: Resource<Descriptor>,
+    path: String,
+) -> WasiResult<String> {
+    // `readlink-at` looks at the last segment itself, so there is no link to follow.
+    match confine_at(accessor, &fd, wasi_fs_types::PathFlags::empty(), path)? {
+        Ok((_, path)) => {
+            let fs = accessor.with_getter::<WasiFilesystem>(T::filesystem);
+            wasi_result(WasiFilesystem::readlink_at(&fs, fd, path).await)
+        }
+        Err(code) => Ok((Err(code),)),
+    }
+}
+
+/// The flags and path to hand to Wasmtime's own `*-at` function: unchanged if the
+/// profile lets guests into subdirectories, else those of [`resolve_direct_entry`]
+/// without following links any further.
+fn confine_at<T: FsView>(
+    accessor: &Accessor<T>,
+    fd: &Resource<Descriptor>,
+    path_flags: wasi_fs_types::PathFlags,
+    path: String,
+) -> wasmtime::Result<Result<(wasi_fs_types::PathFlags, String), wasi_fs_types::ErrorCode>> {
+    use wasi_fs_types::{ErrorCode, PathFlags};
+    accessor.with(|mut a| {
+        let fs = a.data_mut().fs();
+        if fs.profile.profile.allows_subdir_traversal() {
+            return Ok(Ok((path_flags, path)));
+        }
+        let dir = match fs.table.get(fd)? {
+            Descriptor::Dir(d) => Arc::clone(&d.dir),
+            Descriptor::File(_) => return Ok(Err(ErrorCode::NotDirectory)),
+        };
+        let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
+        Ok(resolve_direct_entry(&dir, &path, follow).map(|name| (PathFlags::empty(), name)))
+    })
+}
+
+/// The entry of `dir` that `path` names: a file name, or `.` for `dir` itself. Refuses
+/// every path that leads through or out of a directory. With `follow`, links are
+/// resolved here under the same rule, so that the caller never has to follow one: if a
+/// link is swapped in meanwhile, the caller sees that link and not its target.
+fn resolve_direct_entry(
+    dir: &std::fs::File,
+    path: &str,
+    follow: bool,
+) -> Result<String, wasi_fs_types::ErrorCode> {
+    let mut name = direct_entry_name(path)?;
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        if !follow || name == "." {
+            return Ok(name);
+        }
+        match read_child_link(dir, &name)? {
+            Some(target) => name = direct_entry_name(&target)?,
+            None => return Ok(name),
+        }
+    }
+    Err(wasi_fs_types::ErrorCode::Loop)
+}
+
+fn direct_entry_name(path: &str) -> Result<String, wasi_fs_types::ErrorCode> {
+    let (segments, implies_dir) = split_guest_path(path)?;
+    direct_entry(segments, implies_dir)
+}
+
+/// Reduce a split path to the one name in it, or to `.` if it has none. Everything
+/// else is refused without a look at the disk, so the answer says nothing about what
+/// exists: `sub/..` and `sub/` are refused just like `sub/file`.
+pub(crate) fn direct_entry(
+    segments: Vec<String>,
+    implies_dir: bool,
+) -> Result<String, wasi_fs_types::ErrorCode> {
+    let mut names = segments.into_iter().filter(|s| s != ".");
+    match (names.next(), names.next()) {
+        (None, _) => Ok(".".into()),
+        (Some(name), None) if name != ".." && !implies_dir => Ok(name),
+        _ => Err(wasi_fs_types::ErrorCode::NotPermitted),
+    }
+}
+
+/// Split a relative guest path or link target into its segments, including `.` and
+/// `..`, and say whether it can only name a directory.
+#[cfg(not(windows))]
+fn split_guest_path(path: &str) -> Result<(Vec<String>, bool), wasi_fs_types::ErrorCode> {
+    use wasi_fs_types::ErrorCode;
+    if path.is_empty() {
+        return Err(ErrorCode::NoEntry);
+    }
+    if path.contains('\0') {
+        return Err(ErrorCode::Invalid);
+    }
+    if path.starts_with('/') {
+        return Err(ErrorCode::NotPermitted);
+    }
+    let segments: Vec<String> =
+        path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let implies_dir =
+        path.ends_with('/') || segments.last().is_some_and(|s| matches!(s.as_str(), "." | ".."));
+    Ok((segments, implies_dir))
+}
+
+#[cfg(windows)]
+fn split_guest_path(path: &str) -> Result<(Vec<String>, bool), wasi_fs_types::ErrorCode> {
+    crate::host_fs_windows::split_relative_path(path)
+}
+
+/// The target of the link `name` in `dir`, or `None` if that is not a link or absent.
+#[cfg(unix)]
+fn read_child_link(
+    dir: &std::fs::File,
+    name: &str,
+) -> Result<Option<String>, wasi_fs_types::ErrorCode> {
+    use wasi_fs_types::ErrorCode;
+    let c_name = std::ffi::CString::new(name).map_err(|_| ErrorCode::Invalid)?;
+    match readlink_at_parent(dir, &c_name) {
+        Ok(target) => match target.into_os_string().into_string() {
+            Ok(target) => Ok(Some(target)),
+            Err(_) => Err(ErrorCode::IllegalByteSequence),
+        },
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => Ok(None),
+        Err(e) => Err(ErrorCode::from(e)),
+    }
+}
+
+#[cfg(windows)]
+fn read_child_link(
+    dir: &std::fs::File,
+    name: &str,
+) -> Result<Option<String>, wasi_fs_types::ErrorCode> {
+    crate::host_fs_windows::read_child_link_windows(dir, name)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_child_link(
+    _dir: &std::fs::File,
+    _name: &str,
+) -> Result<Option<String>, wasi_fs_types::ErrorCode> {
+    Err(wasi_fs_types::ErrorCode::Unsupported)
 }
 
 async fn protected_wasi_open_at<T: FsView>(
@@ -118,7 +334,8 @@ async fn protected_wasi_open_at<T: FsView>(
             Descriptor::File(_) => return Ok(Err(wasi_fs_types::ErrorCode::NotDirectory)),
         };
         let protected = Arc::clone(&fs.profile.protected_dirs);
-        match open_at_sandboxed(&base_dir, &path, path_flags, open_flags, flags, perms, &protected) {
+        let subdirs = fs.profile.profile.allows_subdir_traversal();
+        match open_at_sandboxed(&base_dir, &path, path_flags, open_flags, flags, perms, subdirs, &protected) {
             Ok(desc) => Ok(Ok(fs.table.push(desc)?)),
             Err(code) => Ok(Err(code)),
         }
@@ -129,6 +346,10 @@ async fn protected_wasi_open_at<T: FsView>(
 /// Core implementation of the shadowed `wasi:filesystem/types@0.3.0#open-at`
 /// boundary. Runs inline (matching `allow_blocking_current_thread = true` so
 /// sync UI/worker exports never trip `CannotBlockSyncTask`).
+///
+/// Without `allow_subdirs`, only `base_dir` itself (`.`) and the files directly in it
+/// open. Links are followed under the same rule.
+#[allow(clippy::too_many_arguments)]
 fn open_at_sandboxed(
     base_dir: &std::fs::File,
     path: &str,
@@ -136,6 +357,7 @@ fn open_at_sandboxed(
     open_flags: wasi_fs_types::OpenFlags,
     flags: wasi_fs_types::DescriptorFlags,
     perms: FsPerms,
+    allow_subdirs: bool,
     protected_dirs: &[PathBuf],
 ) -> Result<Descriptor, wasi_fs_types::ErrorCode> {
     use wasi_fs_types::{DescriptorFlags as Wdf, ErrorCode, OpenFlags as Wof};
@@ -182,6 +404,7 @@ fn open_at_sandboxed(
         flags,
         perms,
         open_mode,
+        allow_subdirs,
         protected_dirs,
     );
     #[cfg(windows)]
@@ -193,11 +416,12 @@ fn open_at_sandboxed(
         flags,
         perms,
         open_mode,
+        allow_subdirs,
         protected_dirs,
     );
     #[cfg(not(any(unix, windows)))]
     let opened = {
-        let _ = (base_dir, path, path_flags, perms);
+        let _ = (base_dir, path, path_flags, perms, allow_subdirs);
         Err(if protected_dirs.is_empty() { ErrorCode::Unsupported } else { ErrorCode::Access })
     };
 
@@ -222,6 +446,7 @@ fn open_at_sandboxed_unix(
     flags: wasi_fs_types::DescriptorFlags,
     perms: FsPerms,
     open_mode: OpenMode,
+    allow_subdirs: bool,
     protected_dirs: &[PathBuf],
 ) -> Result<Descriptor, wasi_fs_types::ErrorCode> {
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -326,6 +551,14 @@ fn open_at_sandboxed_unix(
             continue;
         }
 
+        let implies_dir = trailing_slash || want_dir_flag;
+        // A name that something follows, or that must be a directory, is a way into a
+        // subdirectory. Refused before looking, so the error does not tell if it exists.
+        // Links get here again with their target's segments.
+        if !allow_subdirs && (!is_last || implies_dir) {
+            return Err(ErrorCode::NotPermitted);
+        }
+
         let c_seg = std::ffi::CString::new(seg).map_err(|_| ErrorCode::Invalid)?;
 
         if !is_last {
@@ -352,7 +585,7 @@ fn open_at_sandboxed_unix(
                 && let Ok(target) = readlink_at_parent(cur_fd, &c_seg)
             {
                 hops += 1;
-                if hops > 40 {
+                if hops > MAX_SYMLINK_HOPS {
                     return Err(ErrorCode::Loop);
                 }
                 push_symlink_target(&target, &mut segments)?;
@@ -361,7 +594,6 @@ fn open_at_sandboxed_unix(
             return Err(ErrorCode::from(e));
         }
 
-        let implies_dir = trailing_slash || want_dir_flag;
         if implies_dir {
             if create || exclusive || truncate || write_flag {
                 return Err(ErrorCode::NotDirectory);
@@ -386,7 +618,7 @@ fn open_at_sandboxed_unix(
                     && let Ok(target) = readlink_at_parent(cur_fd, &c_seg)
                 {
                     hops += 1;
-                    if hops > 40 {
+                    if hops > MAX_SYMLINK_HOPS {
                         return Err(ErrorCode::Loop);
                     }
                     trailing_slash = true;
@@ -425,7 +657,7 @@ fn open_at_sandboxed_unix(
             if e.raw_os_error() == Some(libc::ELOOP) && follow_final && !(create && exclusive) {
                 let target = readlink_at_parent(cur_fd, &c_seg).map_err(ErrorCode::from)?;
                 hops += 1;
-                if hops > 40 {
+                if hops > MAX_SYMLINK_HOPS {
                     return Err(ErrorCode::Loop);
                 }
                 trailing_slash = path_implies_dir_unix(&target);
@@ -438,6 +670,9 @@ fn open_at_sandboxed_unix(
         let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
         let meta = file.metadata().map_err(ErrorCode::from)?;
         if meta.file_type().is_dir() {
+            if !allow_subdirs {
+                return Err(ErrorCode::NotPermitted);
+            }
             if verify_dir_fd_not_protected_or_ancestor(&file, protected_dirs).is_err() {
                 return Err(ErrorCode::Access);
             }
@@ -1847,16 +2082,18 @@ impl Drop for DirStream {
 
 #[cfg(unix)]
 fn clear_errno() {
-    // SAFETY: the errno location is thread-local and always valid to write.
     #[cfg(target_os = "linux")]
+    // SAFETY: the errno location is thread-local and always valid to write.
     unsafe {
         *libc::__errno_location() = 0;
     }
     #[cfg(target_os = "android")]
+    // SAFETY: the errno location is thread-local and always valid to write.
     unsafe {
         *libc::__errno() = 0;
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: the errno location is thread-local and always valid to write.
     unsafe {
         *libc::__error() = 0;
     }
@@ -1911,12 +2148,13 @@ pub fn list_dir_blocking_capped(
             }
             break;
         }
-        // SAFETY: Obtain the address of `d_name` via `&raw const` without
-        // forming an intermediate `&[c_char; 256]` reference (glibc's `dirent`
-        // buffer can be shorter than 256 bytes past `d_name`; matches Rust
-        // stdlib's `library/std/src/sys/fs/unix.rs`). `d_name` is
-        // NUL-terminated and valid until the next `readdir`.
+        // SAFETY: `ent` is a live entry. `&raw const` takes the address of `d_name`
+        // without forming an intermediate `&[c_char; 256]` reference (glibc's
+        // `dirent` buffer can be shorter than 256 bytes past `d_name`; matches Rust
+        // stdlib's `library/std/src/sys/fs/unix.rs`).
         let name_ptr = unsafe { (&raw const (*ent).d_name).cast::<libc::c_char>() };
+        // SAFETY: `d_name` is NUL-terminated and valid until the next `readdir`, and
+        // `name` is not used after that.
         let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
         let bytes = name.to_bytes();
         if bytes == b"." || bytes == b".." {
@@ -2939,6 +3177,7 @@ mod tests {
         t: Tmp,
         dir: std::fs::File,
         perms: FsPerms,
+        subdirs: bool,
         prot: Vec<PathBuf>,
     }
 
@@ -2953,13 +3192,20 @@ mod tests {
             Self {
                 dir: open_dir(&t.root.join("normal")),
                 perms: FsPerms::ReadWrite,
+                subdirs: true,
                 prot: vec![t.root.join("zenith-data")],
                 t,
             }
         }
+        /// As an app with the `scoped` profile.
+        fn scoped(tag: &str) -> Self {
+            Self { perms: FsPerms::ReadOnly, subdirs: false, ..Self::new(tag) }
+        }
         fn open(&self, path: &str, open_flags: Wof, flags: Wdf) -> Result<Descriptor, ErrorCode> {
             let follow = Wpf::SYMLINK_FOLLOW;
-            open_at_sandboxed(&self.dir, path, follow, open_flags, flags, self.perms, &self.prot)
+            open_at_sandboxed(
+                &self.dir, path, follow, open_flags, flags, self.perms, self.subdirs, &self.prot,
+            )
         }
         /// Open for reading.
         fn read(&self, path: &str) -> Result<Descriptor, ErrorCode> {
@@ -3014,7 +3260,7 @@ mod tests {
         let Ok(Descriptor::Dir(sub)) = o.read("sub") else { panic!("expected dir") };
         let open_in_sub = |path| {
             let (follow, none) = (Wpf::SYMLINK_FOLLOW, Wof::empty());
-            open_at_sandboxed(&sub.dir, path, follow, none, Wdf::READ, sub.perms, &o.prot)
+            open_at_sandboxed(&sub.dir, path, follow, none, Wdf::READ, sub.perms, true, &o.prot)
         };
         assert_eq!(contents(open_in_sub("note.txt").unwrap()), "in-sub");
         assert_code!(open_in_sub("../ok.txt"), ErrorCode::NotPermitted, "above sub");
@@ -3167,6 +3413,7 @@ mod tests {
         let fd = table.push(descriptor).unwrap();
         let engine = crate::runner::build_engine().unwrap();
         let mut store = wasmtime::Store::<State>::new(&engine, (Default::default(), table));
+        store.set_epoch_deadline(1);
         let flags = store.run_concurrent(async move |accessor| {
             let fs = accessor.with_getter::<WasiFilesystem>(|(ctx, table): &mut State| {
                 WasiFilesystemCtxView { ctx, table }
@@ -3239,7 +3486,8 @@ mod tests {
         }
         assert_eq!(contents(o.read("rel-ok").unwrap()), "in-sub");
         let (stay, none) = (Wpf::empty(), Wof::empty());
-        let unfollowed = open_at_sandboxed(&o.dir, "rel-ok", stay, none, Wdf::READ, o.perms, &o.prot);
+        let unfollowed =
+            open_at_sandboxed(&o.dir, "rel-ok", stay, none, Wdf::READ, o.perms, true, &o.prot);
         assert_code!(unfollowed, ErrorCode::Loop, "rel-ok");
 
         // Non-regular special file (FIFO): O_NONBLOCK prevents hang, rejected with ErrorCode::Invalid.
@@ -3247,6 +3495,295 @@ mod tests {
         // SAFETY: valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_code!(o.read("pipe.fifo"), ErrorCode::Invalid, "fifo");
+    }
+
+    /// Paths that lead into, through or out of a directory, whether or not it exists.
+    const NOT_DIRECT: [&str; 14] = [
+        "sub/",
+        "./sub/",
+        "sub/.",
+        "sub/..",
+        "sub/note.txt",
+        "./sub/note.txt",
+        "sub/../ok.txt",
+        "sub/../sub",
+        "missing/a",
+        "missing/",
+        "ok.txt/",
+        "ok.txt/.",
+        "..",
+        "../normal/ok.txt",
+    ];
+
+    #[test]
+    fn scoped_open_at_opens_only_direct_siblings() {
+        let o = OpenAt::scoped("at-scoped");
+        for path in ["ok.txt", "./ok.txt", ".//./ok.txt"] {
+            assert_eq!(contents(o.read(path).unwrap()), "original", "{path}");
+        }
+        for path in [".", "./", "./."] {
+            for open_flags in [Wof::empty(), Wof::DIRECTORY] {
+                match o.open(path, open_flags, Wdf::READ) {
+                    Ok(Descriptor::Dir(d)) => assert_eq!(d.perms, FsPerms::ReadOnly),
+                    Ok(Descriptor::File(_)) => panic!("{path}: a file"),
+                    Err(e) => panic!("{path}: {e:?}"),
+                }
+            }
+        }
+        for path in ["sub", "./sub"].into_iter().chain(NOT_DIRECT) {
+            for open_flags in [Wof::empty(), Wof::DIRECTORY] {
+                assert_code!(o.open(path, open_flags, Wdf::READ), ErrorCode::NotPermitted, "{path}");
+            }
+        }
+        assert_code!(o.read("missing"), ErrorCode::NoEntry, "missing");
+        assert_code!(o.read(""), ErrorCode::NoEntry, "empty");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_open_at_follows_symlinks_only_to_direct_siblings() {
+        let o = OpenAt::scoped("at-scoped-links");
+        let normal = o.t.root.join("normal");
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(target, normal.join(name)).unwrap();
+        };
+        std::fs::write(o.t.root.join("outside.txt"), b"outside").unwrap();
+        link("ok.txt", "to-sibling");
+        link("./to-sibling", "to-link");
+        link(".", "to-self");
+        for path in ["to-sibling", "to-link"] {
+            assert_eq!(contents(o.read(path).unwrap()), "original", "{path}");
+        }
+        assert!(matches!(o.read("to-self"), Ok(Descriptor::Dir(_))));
+
+        link("sub/note.txt", "to-nested");
+        link("to-nested", "to-link-to-nested");
+        link("sub", "to-sub");
+        link("sub/", "to-sub-slash");
+        link("sub/../ok.txt", "through-sub");
+        link("../outside.txt", "to-outside");
+        link("..", "to-parent");
+        link(normal.join("ok.txt").to_str().unwrap(), "absolute");
+        for path in [
+            "to-nested", "to-link-to-nested", "to-sub", "to-sub/", "to-sub/note.txt", "to-sub-slash",
+            "through-sub", "to-outside", "to-parent", "absolute", "to-self/ok.txt",
+        ] {
+            assert_code!(o.read(path), ErrorCode::NotPermitted, "{path}");
+        }
+        link("loop-b", "loop-a");
+        link("loop-a", "loop-b");
+        assert_code!(o.read("loop-a"), ErrorCode::Loop, "loop");
+    }
+
+    /// Store data with everything the shadowed WASI functions use.
+    struct GuestState {
+        wasi: wasmtime_wasi::WasiCtx,
+        env: Env,
+    }
+
+    impl WasiView for GuestState {
+        fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+            wasmtime_wasi::WasiCtxView { ctx: &mut self.wasi, table: &mut self.env.table }
+        }
+    }
+
+    impl FsView for GuestState {
+        fn fs(&mut self) -> FsCtx<'_> {
+            self.env.cx()
+        }
+    }
+
+    /// Calls the shadowed WASI functions like a guest that was given `dir`.
+    struct Guest {
+        store: wasmtime::Store<GuestState>,
+        dir: Resource<Descriptor>,
+    }
+
+    impl Guest {
+        /// Opens `file` like the picker does and keeps its `parent-dir`.
+        fn with_parent_of(file: &Path, profile: crate::state::CapabilityProfile) -> Self {
+            let mut env = env_with_profile(HostProfile::with_protected_dirs(profile, vec![]));
+            let picked = open_user_file(file, profile.grants_parent_dir(), &[]).unwrap();
+            let parent = picked.parent.expect("the profile grants the parent directory");
+            let dir = dir_descriptor(parent, FsPerms::ReadOnly, OpenMode::READ);
+            let dir = env.table.push(dir).unwrap();
+            let engine = crate::runner::build_engine().unwrap();
+            let wasi = wasmtime_wasi::WasiCtx::builder().build();
+            let mut store = wasmtime::Store::new(&engine, GuestState { wasi, env });
+            store.set_epoch_deadline(1);
+            Self { store, dir }
+        }
+
+        fn call<R>(
+            &mut self,
+            f: impl AsyncFnOnce(&Accessor<GuestState>, Resource<Descriptor>) -> WasiResult<R>,
+        ) -> Result<R, ErrorCode> {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let dir = borrow(&self.dir);
+            let done = self.store.run_concurrent(async move |accessor| f(accessor, dir).await);
+            rt.block_on(done).unwrap().unwrap().0
+        }
+
+        fn open(&mut self, path: &str) -> Result<Resource<Descriptor>, ErrorCode> {
+            let (follow, none, path) = (Wpf::SYMLINK_FOLLOW, Wof::empty(), path.to_string());
+            self.call(async move |a, fd| {
+                protected_wasi_open_at(a, fd, follow, path, none, Wdf::READ).await
+            })
+        }
+
+        fn stat(&mut self, flags: Wpf, path: &str) -> Result<wasi_fs_types::DescriptorStat, ErrorCode> {
+            let path = path.to_string();
+            self.call(async move |a, fd| confined_stat_at(a, fd, flags, path).await)
+        }
+
+        fn hash(&mut self, flags: Wpf, path: &str) -> Result<(u64, u64), ErrorCode> {
+            let path = path.to_string();
+            self.call(async move |a, fd| confined_metadata_hash_at(a, fd, flags, path).await)
+                .map(|h| (h.lower, h.upper))
+        }
+
+        fn readlink(&mut self, path: &str) -> Result<String, ErrorCode> {
+            let path = path.to_string();
+            self.call(async move |a, fd| confined_readlink_at(a, fd, path).await)
+        }
+    }
+
+    #[test]
+    fn scoped_parent_dir_gives_direct_siblings_and_host_gives_subdirectories() {
+        use crate::state::CapabilityProfile::{Host as HostFs, Scoped, Strict};
+        assert!(HostFs.allows_subdir_traversal());
+        assert!(!Scoped.allows_subdir_traversal() && !Strict.allows_subdir_traversal());
+
+        let o = OpenAt::new("scoped-parent");
+        o.t.file("normal/sibling.txt", b"sibling");
+        let opened = o.t.root.join("normal/ok.txt");
+
+        let picked = open_user_file(&opened, true, &[]).unwrap();
+        assert_eq!(std::io::read_to_string(&picked.file).unwrap(), "original");
+
+        let mut scoped = Guest::with_parent_of(&opened, Scoped);
+        for (name, text) in [("ok.txt", "original"), ("sibling.txt", "sibling")] {
+            let file = scoped.open(name).unwrap();
+            let env = &mut scoped.store.data_mut().env;
+            assert_eq!(std::io::read_to_string(&*os_file(env, &file)).unwrap(), text);
+            let child = env.open_child(&scoped.dir, name).unwrap();
+            assert_eq!(std::io::read_to_string(&*os_file(env, &child)).unwrap(), text);
+        }
+
+        // The listing names the subdirectory, but no function returns a descriptor for it
+        // that could be listed or opened in turn.
+        let env = &mut scoped.store.data_mut().env;
+        Host::list_dir(&mut env.cx(), borrow(&scoped.dir)).unwrap();
+        match env.wait() {
+            Completion::DirListed(_, Ok((names, _))) => {
+                assert_eq!(names, ["ok.txt", "sibling.txt", "sub"]);
+            }
+            _ => panic!("expected DirListed(Ok)"),
+        }
+        for path in ["sub", "./sub", "sub/", "sub/.", "sub/note.txt"] {
+            assert!(scoped.store.data_mut().env.open_child(&scoped.dir, path).is_err(), "{path}");
+            assert_code!(scoped.open(path), ErrorCode::NotPermitted, "{path}");
+        }
+        // `.` is the same directory under the same rule, not a way around it.
+        scoped.dir = scoped.open(".").unwrap();
+        assert!(scoped.open("ok.txt").is_ok());
+        assert_code!(scoped.open("sub/note.txt"), ErrorCode::NotPermitted, "through `.`");
+
+        let mut host = Guest::with_parent_of(&opened, HostFs);
+        assert!(host.open("sub/note.txt").is_ok());
+        host.dir = host.open("sub").unwrap();
+        let env = &mut host.store.data_mut().env;
+        assert!(env.open_child(&host.dir, "note.txt").is_ok());
+        Host::list_dir(&mut env.cx(), borrow(&host.dir)).unwrap();
+        assert!(matches!(env.wait(), Completion::DirListed(_, Ok((names, _))) if names == ["note.txt"]));
+    }
+
+    #[test]
+    fn scoped_stat_and_readlink_do_not_reach_into_subdirectories() {
+        use crate::state::CapabilityProfile::{Host as HostFs, Scoped};
+        use wasi_fs_types::DescriptorType;
+
+        let o = OpenAt::new("scoped-stat");
+        let opened = o.t.root.join("normal/ok.txt");
+        let mut scoped = Guest::with_parent_of(&opened, Scoped);
+        let mut host = Guest::with_parent_of(&opened, HostFs);
+        for flags in [Wpf::empty(), Wpf::SYMLINK_FOLLOW] {
+            for path in ["ok.txt", "./ok.txt"] {
+                assert_eq!(scoped.stat(flags, path).unwrap().size, 8, "{path}");
+                assert_eq!(scoped.hash(flags, path).unwrap(), host.hash(flags, path).unwrap());
+            }
+            // What a listing with types shows as well: the entry, not what is in it.
+            for path in [".", "sub", "./sub"] {
+                let stat = scoped.stat(flags, path).unwrap();
+                assert!(matches!(stat.type_, DescriptorType::Directory), "{path}");
+            }
+            for path in NOT_DIRECT {
+                assert_code!(scoped.stat(flags, path), ErrorCode::NotPermitted, "stat {path}");
+                assert_code!(scoped.hash(flags, path), ErrorCode::NotPermitted, "hash {path}");
+            }
+            assert_code!(scoped.stat(flags, "missing"), ErrorCode::NoEntry, "missing");
+            assert_code!(scoped.stat(flags, ""), ErrorCode::NoEntry, "empty");
+            assert_code!(scoped.stat(flags, "ok.txt\0"), ErrorCode::Invalid, "NUL");
+            assert_eq!(host.stat(flags, "sub/note.txt").unwrap().size, 6);
+            assert!(host.hash(flags, "sub/../sub/note.txt").is_ok());
+        }
+        for path in NOT_DIRECT {
+            assert_code!(scoped.readlink(path), ErrorCode::NotPermitted, "readlink {path}");
+        }
+        assert!(scoped.readlink("ok.txt").is_err(), "not a link");
+
+        // A file descriptor has no entries.
+        scoped.dir = scoped.open("ok.txt").unwrap();
+        assert_code!(scoped.stat(Wpf::empty(), "x"), ErrorCode::NotDirectory, "a file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_stat_and_readlink_resolve_links_only_to_direct_entries() {
+        use crate::state::CapabilityProfile::{Host as HostFs, Scoped};
+        use wasi_fs_types::DescriptorType;
+
+        let o = OpenAt::new("scoped-links");
+        let normal = o.t.root.join("normal");
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(target, normal.join(name)).unwrap();
+        };
+        link("./ok.txt", "to-sibling");
+        link("to-sibling", "to-link");
+        link("sub/note.txt", "to-nested");
+        link("../zenith-data", "to-outside");
+        link("loop", "loop");
+        link("../ok.txt", "sub/up");
+        link("gone", "dangling");
+
+        // The user may open a link to anywhere. Its target is what they chose, but the
+        // descriptor of the folder does not lead there.
+        let picked = open_user_file(&normal.join("to-nested"), true, &[]).unwrap();
+        assert_eq!(std::io::read_to_string(&picked.file).unwrap(), "in-sub");
+        let mut scoped = Guest::with_parent_of(&normal.join("to-nested"), Scoped);
+        assert_code!(scoped.open("to-nested"), ErrorCode::NotPermitted, "to-nested");
+
+        let (stay, follow) = (Wpf::empty(), Wpf::SYMLINK_FOLLOW);
+        for path in ["to-sibling", "to-link"] {
+            assert_eq!(scoped.stat(follow, path).unwrap().size, 8, "{path}");
+            assert_eq!(scoped.hash(follow, path).unwrap(), scoped.hash(stay, "ok.txt").unwrap());
+        }
+        for path in ["to-nested", "to-outside"] {
+            assert_code!(scoped.stat(follow, path), ErrorCode::NotPermitted, "stat {path}");
+            assert_code!(scoped.hash(follow, path), ErrorCode::NotPermitted, "hash {path}");
+            let stat = scoped.stat(stay, path).unwrap();
+            assert!(matches!(stat.type_, DescriptorType::SymbolicLink), "{path}");
+        }
+        assert_code!(scoped.stat(follow, "loop"), ErrorCode::Loop, "loop");
+        assert_code!(scoped.stat(follow, "dangling"), ErrorCode::NoEntry, "dangling");
+
+        assert_eq!(scoped.readlink("to-sibling").unwrap(), "./ok.txt");
+        assert_eq!(scoped.readlink("./to-nested").unwrap(), "sub/note.txt");
+        assert_code!(scoped.readlink("sub/up"), ErrorCode::NotPermitted, "sub/up");
+
+        let mut host = Guest::with_parent_of(&normal.join("ok.txt"), HostFs);
+        assert_eq!(host.stat(follow, "to-nested").unwrap().size, 6);
+        assert_eq!(host.readlink("sub/up").unwrap(), "../ok.txt");
     }
 
     #[cfg(unix)]

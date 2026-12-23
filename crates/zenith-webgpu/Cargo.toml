@@ -39,3 +39,6 @@ wgpu-core = { version = "30.0", features = ["wgsl", "dx12", "noop"] }
 [dev-dependencies]
 # Upstream's dev-dependency (used by the vendored `flags_conversions` tests).
 pastey = "0.2"
+
+# ZENITH-PATCH: vendored upstream crate; opt out of workspace unsafe-documentation lints.
+[lints]

@@ -10,9 +10,9 @@ Every option we have right now sucks in its own way:
 
 Zenith tries a simpler route. You compile an app once into a single `.zenith` file. The user installs Zenith once on their machine. When they install an app, Zenith compiles it into native code for their CPU on the spot.
 
-- **One file, actually small.** My [candela](https://github.com/constantinemagnus/candela) image viewer port ships as a **3.11 MiB** `.zenith` file instead of a 24 MiB native binary, runs straight on the GPU at **120 Hz**, and sits near zero CPU when idle.
+- **One file, actually small.** My [candela](https://github.com/constantinemagnus/candela) image viewer port ships as a **3.1 MiB** `.zenith` file instead of a 24 MiB native binary, runs straight on the GPU at your display's native refresh rate (`~0.2 ms` draw CPU per frame), and sits near zero CPU when idle.
 - **No browser inside.** Apps draw directly with Vulkan, Metal, or DirectX 12, use your system fonts, clipboard, and file dialogs, and work normally from both your launcher and your terminal.
-- **Sane defaults without the portal circus.** By default, an app can only read files you actually open (plus that file's folder), has **no network access**, and is checked with Ed25519 signatures. No endless permission prompts.
+- **Sane defaults without the portal circus.** By default, an app can only read files you actually open (plus the other files directly in that folder, not its subfolders), has **no network access**, and is checked with Ed25519 signatures. No endless permission prompts.
 
 ## How it compares
 
@@ -93,13 +93,14 @@ Every bundle declares a filesystem profile in its manifest, shown before install
 | Capability | `scoped` (default) | `strict` | `host` |
 | :--- | :--- | :--- | :--- |
 | Read files you open (CLI, picker, drop) | Yes | Yes | Yes |
-| Read that file's folder and subfolders | Yes | No | Yes |
+| Read other files directly in that file's folder | Yes | No | Yes |
+| Read files in its subfolders | No | No | Yes |
 | Write into that folder | No | No | Yes |
 | Open or replace arbitrary paths | No | No | Yes (your user's rights) |
 
 Across all profiles:
 
-- **Offline and isolated from your shell.** No network sockets, no DNS, no spawning processes, and no environment variables. Apps can never touch Zenith's own data or cache directories (so opening a file directly inside `$HOME` does not grant access to `$HOME`). Clipboard is allowed unless the manifest sets `clipboard = false`. Memory is capped (256 MiB UI, 128–512 MiB per worker), though CPU and GPU time are not.
+- **Offline and isolated from your shell.** No network sockets, no DNS, no spawning processes, and no environment variables. Apps can never touch Zenith's own data or cache directories (so opening a file directly inside `$HOME` does not grant access to `$HOME`). The clipboard works only while the app's window has keyboard focus, and not at all if the manifest sets `clipboard = false`. Memory is capped (256 MiB UI, 128–512 MiB per worker), though CPU and GPU time are not.
 - **Signed bundles.** Packages carry an Ed25519 signature in Zenith's own `.zsig` format, which leaves room for other algorithms later. Trust is on first use: `zenith install` rejects unsigned bundles unless `--unsigned` is passed and pins the signer, and `zenith update` rejects any other signer unless `--trust-new-key` is passed.
 - **Authenticated native cache.** Locally compiled `.cwasm` files are verified with HMAC-SHA256 before loading, using a per-user key stored in your OS keyring (with a `0600` file fallback if no keyring is available).
 
@@ -113,12 +114,14 @@ Measured on a Ryzen 5 5600X + RTX 3070 at 2560x1440 / 120 Hz on Wayland:
 
 | Metric | Native Candela | `candela.zenith` |
 | :--- | :--- | :--- |
-| **Download size** | 24.0 MiB (plus shared codecs) | **3.11 MiB** (+ 17.3 MiB shared host) |
-| **Warm startup, first frame (p50)** | 216 ms | **220 ms** |
-| **Frame pacing at 120 Hz (p50 / p99)** | — | **8.33 / 8.58 ms** (0.20 ms in `draw`) |
+| **Download size** | 24.0 MiB (plus shared codecs) | **3.1 MiB** (+ 17.34 MiB shared host) |
+| **Warm startup, first frame (p50)** | 216 ms | **204.3 ms**[^warm] |
+| **Frame pacing on 120 Hz display (p50 / p99)** | — | **8.33 / 8.58 ms** (~0.20 ms in `draw`) |
 | **Prefetched next-image step (p50 / p95)** | — | **0.46 / 0.54 ms** |
 | **Idle CPU (image open)** | 0.007% | **0.004%** |
 | **Memory, resident / peak** | 280 / 280 MiB | **189 / 323 MiB** |
+
+[^warm]: Measured in [#5](https://github.com/constantinemagnus/zenith/pull/5), which loads the compiled app while the window and GPU are set up (it was 220 ms at the original measurement). Native Candela took 218.6 ms in the same run; the 216 ms is from the original one, like the pacing, idle and memory numbers.
 
 Where Zenith is currently slower is **CPU-bound image decoding**, because native Candela decodes across multiple threads while the Wasm guest decodes on one thread per image:
 
@@ -132,6 +135,25 @@ Where Zenith is currently slower is **CPU-bound image decoding**, because native
 | `hdr_4k.exr` | 121.9 ms | 272.1 ms | 2.2x |
 
 Full methodology, cold-cache startup breakdowns, `.cwasm` load timings, commit hashes, and reproduction commands live in [docs/benchmarks.md](docs/benchmarks.md).
+
+## Findings & Limitations
+
+Zenith `v0.1.0-alpha` is a completed systems engineering study testing how far a compiler-free WASI 0.3 + WebGPU desktop runtime can be pushed before hitting fundamental platform ceilings.
+
+### What Worked
+
+* **Native-speed GPU launch and frame pacing:** Overlapping authenticated `.cwasm` loading with window and GPU initialization achieves a `204.3 ms` warm first frame (matching native controls) with `~0.2 ms` draw CPU per frame—scaling cleanly to native display refresh rates—from a `3.1 MiB` portable bundle (`candela`) on a `17.34 MiB` stripped host.
+* **Zero-copy host data pipelines:** Passing opaque `HostBlob` handles across `host-fs`, `worker`, and `wasi:webgpu` avoids redundant copies through Wasm linear memory without `mmap`-ing mutable user files (`SIGBUS`).
+* **Strict execution/trust separation:** Isolating Cranelift, algorithm-agile signing (`app.zsig`), `scrypt`, TOML parsing, and ratcheting TOFU state completely outside `zenith-host`—enforced by CI dependency checks—keeps the execution binary small and auditable.
+* **Intent-scoped capabilities:** CLI arguments and drag-and-drop mint non-recursive `scoped` sibling access with zero portal overhead (alongside native OS file pickers) and focus-gated clipboard access, avoiding broad filesystem grants.
+
+### Structural Limitations & Honest Conclusions
+
+* **CPU compute and threading ceiling:** Fixed 128-bit Wasm SIMD, Cranelift codegen, and single-threaded Component Model execution remain `1.6–5.5×` slower on CPU-bound workloads (such as cold 4K JXL/EXR decoding) than native multi-core Rust (`rayon` + AVX2/AVX-512).
+* **Not an OS kernel sandbox:** Wasmtime isolation and `ResourceLimiter` enforce deterministic capability and memory boundaries, not kernel containment. `wgpu-core`, `naga`, Vulkan/Metal/DX12 drivers, and AOT code run in a normal user process; defending against runtime or driver 0-days requires OS containment (Landlock/seccomp, Seatbelt, AppContainer) behind `zenith-host`.
+* **Narrow desktop surface:** Zenith omits AccessKit accessibility trees, audio/video/camera APIs, native menu bars, system trays, and Wayland native drag-and-drop (`winit 0.30`). Wrapping the full 3-OS desktop surface would recreate the exact complexity and bloat Zenith set out to avoid.
+* **Upstream RC instability:** `wasi:webgpu` is an upstream Phase 2 release candidate (`0.3.0-rc.2`) and is not ABI-stable across releases.
+* **Why user-installed runtimes lose in practice:** Native Rust GUI toolkits already eliminate Electron's memory and startup bloat without forcing end users to install a third-party runtime or cutting developers off from OS threads and C/C++ libraries—while browsers own zero-install cross-OS sandboxing (and iOS blocks local `mmap(PROT_EXEC)` AOT outright). As a result, this architecture makes far more sense as an **embeddable GPU/compute plugin engine** inside native applications than as a user-installed universal app platform.
 
 ## Development
 

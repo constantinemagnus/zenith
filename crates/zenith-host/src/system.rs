@@ -3,6 +3,7 @@
 //! `memory-budget-bytes`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasmtime::component::Resource;
 
@@ -19,20 +20,35 @@ pub struct SystemState {
     pub dialogs_enabled: bool,
     /// Whether `clipboard-read`/`clipboard-write` are allowed (false under `--no-clipboard`).
     pub clipboard_enabled: bool,
+    /// Whether the window has keyboard focus; the clipboard is refused without it.
+    /// Written by the host loop (`WindowEvent::Focused`), never by the guest.
+    pub focused: Arc<AtomicBool>,
 }
 
 impl SystemState {
-    pub fn with_policy(dialogs_enabled: bool, clipboard_enabled: bool) -> Self {
+    pub fn with_policy(dialogs_enabled: bool, clipboard_enabled: bool, focused: bool) -> Self {
         Self {
             fonts: None,
             dialogs_enabled,
             clipboard_enabled,
+            focused: Arc::new(AtomicBool::new(focused)),
         }
     }
 
     #[cfg(test)]
     pub fn new(dialogs_enabled: bool) -> Self {
-        Self::with_policy(dialogs_enabled, true)
+        Self::with_policy(dialogs_enabled, true, false)
+    }
+
+    /// Why a clipboard request made right now must be refused, if it must.
+    fn clipboard_denied(&self) -> Option<&'static str> {
+        if !self.clipboard_enabled {
+            Some("clipboard disabled by capability policy")
+        } else if !self.focused.load(Ordering::Acquire) {
+            Some("clipboard access denied: window is not focused")
+        } else {
+            None
+        }
     }
 
     fn fonts(&mut self) -> &fontdb::Database {
@@ -163,13 +179,9 @@ pub(crate) fn read_memory_budget() -> u64 {
 impl Host for HostState {
     fn clipboard_read(&mut self, mime: String) -> wasmtime::Result<u64> {
         let services = Arc::clone(&self.services);
-        if !self.system.clipboard_enabled {
-            return services.reject_option_a(|id| {
-                Completion::ClipboardReadDone(
-                    id,
-                    Err("clipboard disabled by capability policy".into()),
-                )
-            });
+        if let Some(why) = self.system.clipboard_denied() {
+            return services
+                .reject_option_a(|id| Completion::ClipboardReadDone(id, Err(why.into())));
         }
         services.try_reserve_completion_slot()?;
         let Some(id) = services.try_next_request_id() else {
@@ -189,13 +201,9 @@ impl Host for HostState {
     fn clipboard_write(&mut self, mime: String, data: Resource<HostBlob>) -> wasmtime::Result<u64> {
         let bytes = Arc::clone(&self.table.get(&data)?.data);
         let services = Arc::clone(&self.services);
-        if !self.system.clipboard_enabled {
-            return services.reject_option_a(|id| {
-                Completion::ClipboardWriteDone(
-                    id,
-                    Err("clipboard disabled by capability policy".into()),
-                )
-            });
+        if let Some(why) = self.system.clipboard_denied() {
+            return services
+                .reject_option_a(|id| Completion::ClipboardWriteDone(id, Err(why.into())));
         }
         services.try_reserve_completion_slot()?;
         let Some(id) = services.try_next_request_id() else {
@@ -289,45 +297,123 @@ mod tests {
     use crate::shell::ShellState;
     use crate::state::{HostProfile, Services};
     use crate::worker::{EpochCanceller, MemLimiter};
+    use std::time::{Duration, Instant};
     use wasmtime::component::ResourceTable;
     use wasmtime_wasi::WasiCtx;
 
+    /// A guest's view of the mock clipboard under the given policy.
+    struct Clip {
+        // Field order is drop order: the state holds the only poll notifier, so it
+        // must go before the poll thread is joined.
+        hs: HostState,
+        _poll: crate::gpu::PollThread,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Clip {
+        fn new(system: SystemState) -> Self {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let gpu = crate::gpu::Gpu::new_headless(16, 16).unwrap();
+            let (notifier, poll) = crate::gpu::PollThread::spawn(Arc::clone(&gpu.global)).unwrap();
+            let services = Arc::new(Services::new(
+                WakeSignal::new(),
+                rt.handle().clone(),
+                ClipboardHandle::spawn(ClipboardMode::Mock),
+            ));
+            let hs = HostState {
+                wasi: WasiCtx::builder().build(),
+                table: ResourceTable::new(),
+                services,
+                profile: HostProfile::default(),
+                shell: ShellState::new(None, gpu.surface_config()),
+                system,
+                gpu: gpu.shared(notifier),
+                canceller: EpochCanceller::new(crate::runner::build_engine().unwrap()),
+                limiter: MemLimiter::new(POOL_MAX_MEMORY_BYTES as u64),
+                workers: None,
+                workers_disabled: false,
+            };
+            Self { hs, _poll: poll, _rt: rt }
+        }
+
+        /// The completion of the only request in flight.
+        fn wait(&self) -> Completion {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // The result is queued before the request stops counting as in flight.
+            while self.hs.services.in_flight() != 0 {
+                assert!(Instant::now() < deadline, "completion timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut done = self.hs.services.take_completions();
+            assert_eq!(done.len(), 1);
+            done.remove(0)
+        }
+
+        fn write(&mut self, text: &str) -> Result<(), String> {
+            let blob = self.hs.table.push(HostBlob::new(text.into())).unwrap();
+            let data = Resource::new_borrow(blob.rep());
+            let id = Host::clipboard_write(&mut self.hs, "text/plain".into(), data).unwrap();
+            match self.wait() {
+                Completion::ClipboardWriteDone(got, r) if got == id => r,
+                _ => panic!("expected the completion of write {id}"),
+            }
+        }
+
+        fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
+            let id = Host::clipboard_read(&mut self.hs, "text/plain".into()).unwrap();
+            match self.wait() {
+                Completion::ClipboardReadDone(got, r) if got == id => {
+                    r.map(|blob| blob.map(|b| b.data.to_vec()))
+                }
+                _ => panic!("expected the completion of read {id}"),
+            }
+        }
+
+        /// Both requests are refused at once, without ever being in flight.
+        fn assert_refused(&mut self, why: &str) {
+            let blob = self.hs.table.push(HostBlob::new(b"secret".to_vec())).unwrap();
+            let data = Resource::new_borrow(blob.rep());
+            let rid = Host::clipboard_read(&mut self.hs, "text/plain".into()).unwrap();
+            assert_eq!(self.hs.services.in_flight(), 0);
+            let wid = Host::clipboard_write(&mut self.hs, "text/plain".into(), data).unwrap();
+            assert_eq!(self.hs.services.in_flight(), 0);
+            let done = self.hs.services.take_completions();
+            assert_eq!(done.len(), 2);
+            assert!(matches!(
+                &done[0],
+                Completion::ClipboardReadDone(id, Err(m)) if *id == rid && m.contains(why)
+            ));
+            assert!(matches!(
+                &done[1],
+                Completion::ClipboardWriteDone(id, Err(m)) if *id == wid && m.contains(why)
+            ));
+        }
+    }
+
     #[test]
     fn no_clipboard_policy_rejects_read_and_write() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let gpu = crate::gpu::Gpu::new_headless(16, 16).unwrap();
-        let (notifier, _poll) = crate::gpu::PollThread::spawn(Arc::clone(&gpu.global)).unwrap();
-        let services = Arc::new(Services::new(
-            WakeSignal::new(),
-            rt.handle().clone(),
-            ClipboardHandle::spawn(ClipboardMode::Mock),
-        ));
-        let mut hs = HostState {
-            wasi: WasiCtx::builder().build(),
-            table: ResourceTable::new(),
-            services: Arc::clone(&services),
-            profile: HostProfile::default(),
-            shell: ShellState::new(None, gpu.surface_config()),
-            system: SystemState::with_policy(false, false),
-            gpu: gpu.shared(notifier),
-            canceller: EpochCanceller::new(crate::runner::build_engine().unwrap()),
-            limiter: MemLimiter::new(POOL_MAX_MEMORY_BYTES as u64),
-            workers: None,
-            workers_disabled: false,
-        };
-        let blob = hs.table.push(HostBlob::new(b"secret".to_vec())).unwrap();
-        let rid = Host::clipboard_read(&mut hs, "text/plain".into()).unwrap();
-        let wid = Host::clipboard_write(&mut hs, "text/plain".into(), Resource::new_borrow(blob.rep())).unwrap();
-        let comps = services.take_completions();
-        assert_eq!(comps.len(), 2);
-        assert!(matches!(
-            &comps[0],
-            Completion::ClipboardReadDone(id, Err(m)) if *id == rid && m.contains("clipboard disabled")
-        ));
-        assert!(matches!(
-            &comps[1],
-            Completion::ClipboardWriteDone(id, Err(m)) if *id == wid && m.contains("clipboard disabled")
-        ));
-        assert_eq!(services.in_flight(), 0);
+        // The policy is checked first, so focus changes neither the outcome nor the reason.
+        for focused in [true, false] {
+            Clip::new(SystemState::with_policy(false, false, focused))
+                .assert_refused("clipboard disabled");
+        }
+    }
+
+    #[test]
+    fn clipboard_follows_window_focus() {
+        let mut clip = Clip::new(SystemState::with_policy(false, true, false));
+        let focused = Arc::clone(&clip.hs.system.focused);
+        clip.assert_refused("not focused");
+
+        focused.store(true, Ordering::Release);
+        assert_eq!(clip.read(), Ok(None), "a refused write must not reach the clipboard");
+        assert_eq!(clip.write("copied"), Ok(()));
+        assert_eq!(clip.read(), Ok(Some(b"copied".to_vec())));
+
+        focused.store(false, Ordering::Release);
+        clip.assert_refused("not focused");
+
+        focused.store(true, Ordering::Release);
+        assert_eq!(clip.read(), Ok(Some(b"copied".to_vec())));
     }
 }

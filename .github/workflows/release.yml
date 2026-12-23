@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Dry run: builds and packs everything, but attests and publishes nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_TOOLS_VERSION: "1.263.0"
+  # Never touch an OS keyring (docs/decisions.md, DEC-018). Quoted: a bare `off` is a YAML boolean.
+  ZENITH_KEYRING: "off"
+
+defaults:
+  run:
+    shell: bash # Git Bash on Windows
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The same runners and wasm-tools checksums as in ci.yml, for the reasons given there.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            wasm_tools: x86_64-linux.tar.gz
+            wasm_tools_sha256: 21c036c1740a0552124c79c6e2170cb61c5b016005671a6d5bc06cf642165431
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            wasm_tools: aarch64-macos.tar.gz
+            wasm_tools_sha256: b568f04746a699c4068b8d751779b60b501cf2cab6d259a3bc973eb5eeb1f62b
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            wasm_tools: x86_64-windows.zip
+            wasm_tools_sha256: 0803df158b4dbea6b029d11f4206c414f432f0447af91542817061e4f0bd912e
+    steps:
+      # Windows runners convert to CRLF by default, which breaks the shell scripts.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A C toolchain for zstd-sys and wasmtime.
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential
+
+      # Installs the toolchain, components and target that rust-toolchain.toml declares.
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update && rustc -vV
+
+      # Caches dependencies only: the workspace crates and the final binaries are always rebuilt.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+
+      # check-invariants.sh only warns without it.
+      - name: Install wasm-tools
+        env:
+          ASSET: ${{ matrix.wasm_tools }}
+          SHA256: ${{ matrix.wasm_tools_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          file="wasm-tools-$WASM_TOOLS_VERSION-$ASSET"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/$file"
+          if command -v sha256sum > /dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          actual="$("${sum[@]}" < "$file" | cut -d' ' -f1)"
+          [ "$actual" = "$SHA256" ] || { echo "::error::$file has sha256 $actual"; exit 1; }
+          case "$file" in
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -q "$file"
+              else
+                powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$file' -DestinationPath . -Force"
+              fi
+              ;;
+            *) tar -xzf "$file" ;;
+          esac
+          dir="${file%.zip}"
+          echo "$RUNNER_TEMP/${dir%.tar.gz}" >> "$GITHUB_PATH"
+
+      # One package at a time, never the whole workspace (DEC-001).
+      - name: Release build
+        run: ./scripts/build-release.sh --locked
+
+      # After the build, so that it also scans the release zenith-host.
+      - name: Check invariants
+        run: ./scripts/check-invariants.sh
+
+      - name: Stage and pack
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          [ "$host" = "$TARGET" ] || { echo "::error::built for $host, expected $TARGET"; exit 1; }
+
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="dry-run-${GITHUB_SHA::7}"
+          fi
+          name="zenith-$version-$TARGET"
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+
+          mkdir -p "dist/$name"
+          cp README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          for bin in zenith zenith-host zenith-compile; do
+            staged="dist/$name/$bin$exe"
+            cp "target/release/$bin$exe" "$staged"
+            case "$RUNNER_OS" in
+              Linux) strip "$staged" ;;
+              macOS)
+                # Stripping breaks the linker's signature, and Apple Silicon runs no unsigned code.
+                # Entitlements: docs/platform-packaging.md.
+                strip "$staged"
+                if [ "$bin" = zenith-host ]; then
+                  codesign --force --sign - --entitlements crates/zenith-host/entitlements.plist "$staged"
+                else
+                  codesign --force --sign - "$staged"
+                fi
+                codesign --verify --strict "$staged"
+                ;;
+              Windows) ;; # MSVC keeps symbols in a separate .pdb
+            esac
+            "$staged" --help > /dev/null # still starts
+          done
+
+          cd dist
+          case "$ARCHIVE" in
+            tar.gz) COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name" ;; # no ._* files from macOS
+            zip) 7z a -tzip "$name.zip" "$name" ;;
+          esac
+          ls -l "$name" "$name.$ARCHIVE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/zenith-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz *.zip | LC_ALL=C sort -k 2 > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 3 ] || { echo "::error::expected 3 archives"; exit 1; }
+
+      - name: Upload the dry run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: dist/
+          if-no-files-found: error
+
+      - name: Attest
+        if: github.event_name == 'push'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+
+      - name: Publish the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }} # there is no checkout here
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--verify-tag --generate-notes)
+          case "$TAG" in
+            *-*) flags+=(--prerelease) ;; # e.g. v0.1.0-alpha
+          esac
+          gh release create "$TAG" "${flags[@]}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS

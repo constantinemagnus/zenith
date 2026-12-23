@@ -282,6 +282,10 @@ impl ApplicationHandler<HostWake> for App {
         if live.quitting {
             return;
         }
+        // At once, not with the batched `InputEvent::Focused` that the guest gets below.
+        if let WindowEvent::Focused(focused) = &event {
+            live.s.focus_flag.store(*focused, Ordering::Release);
+        }
         match &event {
             WindowEvent::Resized(size) => {
                 let scale = live.window.scale_factor();

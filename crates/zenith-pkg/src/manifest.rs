@@ -6,7 +6,7 @@ use zenith_keystore::fsutil::is_windows_reserved_device_name;
 use crate::{PkgError, Result};
 
 pub const MANIFEST_SCHEMA_V1: u32 = 1;
-pub const HOST_VERSION: &str = "0.1.0";
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MIN_WORKER_MEMORY_MIB: u32 = 16;
 pub const MAX_WORKER_MEMORY_MIB: u32 = 512;
 pub const DEFAULT_WORKER_MEMORY_MIB: u32 = 128;
