@@ -108,7 +108,7 @@ This stops nosy apps and catches tampered bundles or caches, but it is not a bou
 
 ## Real-world numbers: Candela port
 
-To test Zenith on something real, I ported my image viewer [candela](https://github.com/constantinemagnus/candela) (Wasm port on the [`zenith` branch](https://github.com/constantinemagnus/candela/tree/zenith)). The Zenith port shares the same decoders, though it currently has a simpler UI/renderer, decodes single-threaded in Wasm, outputs SDR only, and skips AVIF/HEIC/animation—so these numbers compare the port against native Candela, not an identical binary.
+To test Zenith on something real, I ported my image viewer [candela](https://github.com/constantinemagnus/candela) (frozen `v0.2.0` Wasm port at the [`zenith-v0.1.0-alpha` tag](https://github.com/constantinemagnus/candela/tree/zenith-v0.1.0-alpha)). The Zenith port shares the same decoders, though it currently has a simpler UI/renderer, decodes single-threaded in Wasm, outputs SDR only, and skips AVIF/HEIC/animation—so these numbers compare the port against native Candela, not an identical binary.
 
 Measured on a Ryzen 5 5600X + RTX 3070 at 2560x1440 / 120 Hz on Wayland:
 
