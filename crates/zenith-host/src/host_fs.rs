@@ -168,44 +168,48 @@ fn open_at_sandboxed(
         open_mode |= OpenMode::READ;
     }
 
-    if perms.write_not_permitted() && (create || open_mode.contains(OpenMode::WRITE)) {
-        return Err(ErrorCode::NotPermitted);
+    let mutate_dir = flags.contains(Wdf::MUTATE_DIRECTORY);
+    if perms.write_not_permitted() && (mutate_dir || open_mode.contains(OpenMode::WRITE)) {
+        return Err(ErrorCode::ReadOnly);
     }
 
     #[cfg(unix)]
-    {
-        open_at_sandboxed_unix(
-            base_dir,
-            path,
-            path_flags,
-            open_flags,
-            flags,
-            perms,
-            open_mode,
-            protected_dirs,
-        )
-    }
+    let opened = open_at_sandboxed_unix(
+        base_dir,
+        path,
+        path_flags,
+        open_flags,
+        flags,
+        perms,
+        open_mode,
+        protected_dirs,
+    );
     #[cfg(windows)]
-    {
-        crate::host_fs_windows::open_at_sandboxed_windows(
-            base_dir,
-            path,
-            path_flags,
-            open_flags,
-            flags,
-            perms,
-            open_mode,
-            protected_dirs,
-        )
-    }
+    let opened = crate::host_fs_windows::open_at_sandboxed_windows(
+        base_dir,
+        path,
+        path_flags,
+        open_flags,
+        flags,
+        perms,
+        open_mode,
+        protected_dirs,
+    );
     #[cfg(not(any(unix, windows)))]
+    let opened = {
+        let _ = (base_dir, path, path_flags, perms);
+        Err(if protected_dirs.is_empty() { ErrorCode::Unsupported } else { ErrorCode::Access })
+    };
+
+    let mut opened = opened?;
+    // `get-flags` reports this bit of a directory as `mutate-directory`; what the guest may
+    // do is up to `perms`. On a file it would claim write access that the handle lacks.
+    if let Descriptor::Dir(dir) = &mut opened
+        && mutate_dir
     {
-        let _ = (base_dir, path, path_flags, open_flags, flags, perms, open_mode);
-        if !protected_dirs.is_empty() {
-            return Err(ErrorCode::Access);
-        }
-        Err(ErrorCode::Unsupported)
+        dir.open_mode |= OpenMode::WRITE;
     }
+    Ok(opened)
 }
 
 #[cfg(unix)]
@@ -3128,8 +3132,15 @@ mod tests {
             ("ok.txt", Wof::empty(), rw()),
             ("ok.txt", Wof::TRUNCATE, Wdf::READ),
             ("new.txt", Wof::CREATE, Wdf::READ),
+            ("new.txt", Wof::CREATE | Wof::EXCLUSIVE, Wdf::READ),
+            ("ok.txt", Wof::CREATE | Wof::EXCLUSIVE, Wdf::READ),
+            ("sub", Wof::empty(), Wdf::MUTATE_DIRECTORY),
+            ("sub", Wof::DIRECTORY, Wdf::READ | Wdf::MUTATE_DIRECTORY),
+            (".", Wof::empty(), Wdf::READ | Wdf::MUTATE_DIRECTORY),
+            ("sub/..", Wof::empty(), Wdf::READ | Wdf::MUTATE_DIRECTORY),
         ] {
-            assert_code!(o.open(path, open_flags, flags), ErrorCode::NotPermitted, "{open_flags:?}");
+            let opened = o.open(path, open_flags, flags);
+            assert_code!(opened, ErrorCode::ReadOnly, "{path} {open_flags:?} {flags:?}");
         }
         assert_eq!(o.on_disk("normal/ok.txt"), b"original");
         assert!(!o.t.root.join("normal/new.txt").exists());
@@ -3137,10 +3148,57 @@ mod tests {
             Ok(Descriptor::File(f)) => assert_eq!(f.perms, FsPerms::ReadOnly),
             _ => panic!("expected file"),
         }
-        match o.open("sub", Wof::DIRECTORY, Wdf::READ | Wdf::MUTATE_DIRECTORY) {
-            Ok(Descriptor::Dir(d)) => assert_eq!(d.perms, FsPerms::ReadOnly, "not widened"),
+        match o.open("sub", Wof::DIRECTORY, Wdf::READ) {
+            Ok(Descriptor::Dir(d)) => {
+                assert_eq!(d.perms, FsPerms::ReadOnly);
+                assert_eq!(guest_flags(Descriptor::Dir(d)), Wdf::READ);
+            }
             _ => panic!("expected dir"),
         }
+    }
+
+    /// What a guest gets from `descriptor.get-flags`.
+    fn guest_flags(descriptor: Descriptor) -> Wdf {
+        use wasi_fs_types::HostDescriptorWithStore;
+        use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemCtx, WasiFilesystemCtxView};
+
+        type State = (WasiFilesystemCtx, ResourceTable);
+        let mut table = ResourceTable::new();
+        let fd = table.push(descriptor).unwrap();
+        let engine = crate::runner::build_engine().unwrap();
+        let mut store = wasmtime::Store::<State>::new(&engine, (Default::default(), table));
+        let flags = store.run_concurrent(async move |accessor| {
+            let fs = accessor.with_getter::<WasiFilesystem>(|(ctx, table): &mut State| {
+                WasiFilesystemCtxView { ctx, table }
+            });
+            WasiFilesystem::get_flags(&fs, fd).await
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        match rt.block_on(flags).unwrap() {
+            Ok(flags) => flags,
+            Err(e) => panic!("get-flags: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn wasi_open_at_reports_mutate_directory_only_where_requested() {
+        let o = OpenAt::new("at-mutate");
+        let mutate = Wdf::READ | Wdf::MUTATE_DIRECTORY;
+        for path in ["sub", "sub/", "sub/.", ".", "sub/..", "sub/../sub"] {
+            for open_flags in [Wof::empty(), Wof::DIRECTORY] {
+                for flags in [Wdf::READ, mutate] {
+                    let dir = o.open(path, open_flags, flags).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                    assert!(matches!(dir, Descriptor::Dir(_)), "{path}");
+                    assert_eq!(guest_flags(dir), flags, "{path}");
+                }
+            }
+            // It is not a way to open a directory for writing.
+            let write = o.open(path, Wof::empty(), mutate | Wdf::WRITE);
+            assert!(matches!(write, Err(ErrorCode::IsDirectory | ErrorCode::NotDirectory)), "{path}");
+        }
+        // On a file it means nothing, least of all write access.
+        assert_eq!(guest_flags(o.open("ok.txt", Wof::empty(), mutate).unwrap()), Wdf::READ);
+        assert_eq!(guest_flags(o.open("ok.txt", Wof::empty(), rw()).unwrap()), rw());
     }
 
     #[test]

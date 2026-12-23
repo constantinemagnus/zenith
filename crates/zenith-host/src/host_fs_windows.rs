@@ -1065,7 +1065,8 @@ mod tests {
             assert!(matches!(split_relative_path(path), Err(ErrorCode::NotPermitted)), "{path}");
         }
         for path in [
-            "a\0", "/a\0", "ab:stream", "sub/C:/a", "NUL", "sub/con.txt", "a.", "a /b", ".../a", "a*",
+            "a\0", "/a\0", "ab:stream", "file.txt:stream", "file.txt::$DATA", "::$DATA",
+            "sub/file.txt:stream", "sub/C:/a", "NUL", "sub/con.txt", "a.", "a /b", ".../a", "a*",
             "a?b/..",
         ] {
             assert!(matches!(split_relative_path(path), Err(ErrorCode::Invalid)), "{path:?}");
