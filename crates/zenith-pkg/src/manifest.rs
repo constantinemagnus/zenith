@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use zenith_keystore::fsutil::is_windows_reserved_device_name;
 
 use crate::{PkgError, Result};
 
@@ -206,6 +207,26 @@ impl Manifest {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Rules on top of [`Self::validate`] for a bundle that is packed or installed now.
+    /// Kept apart from it because rollback and recovery parse the manifests of installed
+    /// versions again, and those may be older than these rules.
+    pub fn validate_new_bundle(&self) -> Result<()> {
+        let Some(command) = &self.integration.command else {
+            return Ok(());
+        };
+        if command.ends_with('.') {
+            return Err(PkgError::InvalidManifest(format!(
+                "integration.command `{command}` must not end with `.`"
+            )));
+        }
+        if is_windows_reserved_device_name(command) {
+            return Err(PkgError::InvalidManifest(format!(
+                "integration.command `{command}` is a Windows reserved device name"
+            )));
+        }
         Ok(())
     }
 
@@ -570,6 +591,17 @@ version = "0.1.0"
         // Bad command
         assert!(Manifest::from_toml_str(&valid_toml().replace("command = \"demo-app\"", "command = \"Demo\"")).is_err());
         assert!(Manifest::from_toml_str(&valid_toml().replace("command = \"demo-app\"", "command = \"../bin\"")).is_err());
+        assert!(validate_command("foo ").is_err());
+        // Refused in new bundles, but installed versions that have them must still parse.
+        let with_command = |cmd: &str| {
+            Manifest::from_toml_str(&valid_toml().replace("command = \"demo-app\"", &format!("command = \"{cmd}\""))).unwrap()
+        };
+        for bad_cmd in ["foo.", "con", "nul", "aux", "prn", "com1", "lpt9", "con.app", "com3.tool"] {
+            assert!(with_command(bad_cmd).validate_new_bundle().is_err(), "command `{bad_cmd}` must be rejected");
+        }
+        for ok_cmd in ["console", "null", "com0", "com10", "my.con"] {
+            assert!(with_command(ok_cmd).validate_new_bundle().is_ok(), "command `{ok_cmd}` should be allowed");
+        }
         // Bad profile
         assert!(Manifest::from_toml_str(&valid_toml().replace("profile = \"scoped\"", "profile = \"root\"")).is_err());
         // Unsupported gpu = false

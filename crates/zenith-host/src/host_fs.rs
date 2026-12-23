@@ -426,6 +426,9 @@ fn open_at_sandboxed_unix(
             }
             return Ok(dir_descriptor(file, perms, open_mode));
         }
+        if !meta.file_type().is_file() {
+            return Err(ErrorCode::Invalid);
+        }
         if verify_file_fd_not_protected(&file, protected_dirs).is_err() {
             return Err(ErrorCode::Access);
         }
@@ -571,8 +574,42 @@ fn resolve_for_protection(path: &Path) -> PathBuf {
     }
 }
 
+/// Component-wise Unicode case-folded prefix check for case-insensitive filesystems
+/// (macOS APFS and Windows).
+fn path_starts_with_case_insensitive(candidate: &Path, prefix: &Path) -> bool {
+    let mut cand_it = candidate.components();
+    for p_comp in prefix.components() {
+        let Some(c_comp) = cand_it.next() else {
+            return false;
+        };
+        match (c_comp, p_comp) {
+            (Component::Normal(c), Component::Normal(p)) => {
+                if c.to_string_lossy().to_lowercase() != p.to_string_lossy().to_lowercase() {
+                    return false;
+                }
+            }
+            (a, b) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn path_has_prefix(candidate: &Path, prefix: &Path, case_insensitive: bool) -> bool {
+    candidate.starts_with(prefix)
+        || (case_insensitive && path_starts_with_case_insensitive(candidate, prefix))
+}
+
 /// Also resolve every symlink prefix along `path` (handles `/tmp/link_to_zenith/nonexistent/new`).
 fn is_path_under_protected(path: &Path, protected_dirs: &[PathBuf]) -> bool {
+    is_path_under_protected_with_case(path, protected_dirs, cfg!(any(windows, target_os = "macos")))
+}
+
+fn is_path_under_protected_with_case(
+    path: &Path,
+    protected_dirs: &[PathBuf],
+    case_insensitive: bool,
+) -> bool {
     if protected_dirs.is_empty() {
         return false;
     }
@@ -586,8 +623,12 @@ fn is_path_under_protected(path: &Path, protected_dirs: &[PathBuf]) -> bool {
         .collect();
 
     let matches_any = |candidate: &Path| {
-        resolved_protected.iter().any(|p| candidate.starts_with(p))
-            || lex_protected.iter().any(|p| candidate.starts_with(p))
+        resolved_protected
+            .iter()
+            .any(|p| path_has_prefix(candidate, p, case_insensitive))
+            || lex_protected
+                .iter()
+                .any(|p| path_has_prefix(candidate, p, case_insensitive))
     };
 
     let resolved = resolve_for_protection(path);
@@ -647,10 +688,22 @@ fn is_path_under_protected(path: &Path, protected_dirs: &[PathBuf]) -> bool {
 /// Return true if `path` is equal to, inside, or an ancestor of any protected
 /// Zenith directory (checked against both resolved and lexical paths).
 fn is_path_protected_or_ancestor(path: &Path, protected_dirs: &[PathBuf]) -> bool {
+    is_path_protected_or_ancestor_with_case(
+        path,
+        protected_dirs,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+fn is_path_protected_or_ancestor_with_case(
+    path: &Path,
+    protected_dirs: &[PathBuf],
+    case_insensitive: bool,
+) -> bool {
     if protected_dirs.is_empty() {
         return false;
     }
-    if is_path_under_protected(path, protected_dirs) {
+    if is_path_under_protected_with_case(path, protected_dirs, case_insensitive) {
         return true;
     }
     let resolved = resolve_for_protection(path);
@@ -679,10 +732,10 @@ fn is_path_protected_or_ancestor(path: &Path, protected_dirs: &[PathBuf]) -> boo
     protected_dirs.iter().any(|d| {
         let rd = resolve_for_protection(d);
         let ld = normalize_lexical(d);
-        rd.starts_with(&resolved)
-            || ld.starts_with(&resolved)
-            || rd.starts_with(&lex)
-            || ld.starts_with(&lex)
+        path_has_prefix(&rd, &resolved, case_insensitive)
+            || path_has_prefix(&ld, &resolved, case_insensitive)
+            || path_has_prefix(&rd, &lex, case_insensitive)
+            || path_has_prefix(&ld, &lex, case_insensitive)
     })
 }
 
@@ -841,7 +894,15 @@ fn collect_protected_ids_with_limits(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Protected root does not exist yet on disk: valid empty root.
+                // Protected root does not exist yet on disk: walk `openat("..")` from
+                // the deepest existing ancestor so symlinked/bind-mounted parents are
+                // still captured in `ancestor_ids`.
+                for anc in resolved.ancestors().skip(1) {
+                    if let Ok(df) = open_parent_dir_nonblock(anc) {
+                        collect_fd_ancestors(&df, &mut ancestor_ids);
+                        break;
+                    }
+                }
             }
             Err(_) => {
                 complete = false;
@@ -2720,6 +2781,112 @@ mod tests {
     }
 
     #[test]
+    fn case_insensitive_protected_paths_catch_existing_and_nonexistent_roots() {
+        let t = Tmp::new("case-prot");
+        let existing_root = t.root.join("zenith-existing");
+        let nonexistent_root = t.root.join("zenith-future");
+        std::fs::create_dir_all(existing_root.join("keys")).unwrap();
+        let prot = vec![existing_root.clone(), nonexistent_root.clone()];
+
+        // Existing protected root accessed with uppercase / mixed case.
+        assert!(is_path_under_protected_with_case(
+            &t.root.join("ZENITH-EXISTING/KEYS/cache.hmac"),
+            &prot,
+            true,
+        ));
+        assert!(is_path_under_protected_with_case(
+            &t.root.join("Zenith-Existing"),
+            &prot,
+            true,
+        ));
+
+        // Non-existent protected root (e.g. before first compile) accessed with different casing.
+        assert!(is_path_under_protected_with_case(
+            &t.root.join("ZENITH-FUTURE/keys/cache.hmac"),
+            &prot,
+            true,
+        ));
+        assert!(is_path_under_protected_with_case(
+            &t.root.join("Zenith-Future"),
+            &prot,
+            true,
+        ));
+
+        // Ancestor check with existing parent of a non-existent protected root.
+        assert!(is_path_protected_or_ancestor_with_case(&t.root, &prot, true));
+        let non_prot = t.root.join("zenith-other/file.txt");
+        assert!(!is_path_under_protected_with_case(&non_prot, &prot, true));
+        assert!(!is_path_protected_or_ancestor_with_case(&non_prot, &prot, true));
+
+        // Even when the protected root does not exist yet on disk, its existing parent
+        // directory is recorded in `ancestor_ids` so directory opens on the parent fail.
+        let parent_fd = std::fs::File::open(&t.root).unwrap();
+        assert!(verify_dir_fd_not_protected_or_ancestor(&parent_fd, &[nonexistent_root]).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_path_under_protected(
+                &t.root.join("ZENITH-FUTURE/keys/cache.hmac"),
+                &prot,
+            ));
+            assert!(is_path_under_protected(
+                &t.root.join("ZENITH-EXISTING/Keys/cache.hmac"),
+                &prot,
+            ));
+        }
+    }
+
+    /// First run on macOS: `~/Library/Application Support` exists, `zenith` in it does not.
+    #[test]
+    fn missing_protected_root_keeps_siblings_accessible() {
+        use crate::state::CapabilityProfile;
+        let t = Tmp::new("missing-root");
+        let support = t.root.join("Application Support");
+        let sibling = support.join("OtherApp");
+        // Shares a name prefix with the protected directory, but is not below it.
+        let similar = support.join("zenith-notes");
+        std::fs::create_dir_all(sibling.join("nested")).unwrap();
+        std::fs::create_dir(&similar).unwrap();
+        let in_sibling = t.file("Application Support/OtherApp/doc.txt", b"doc");
+        let in_parent = t.file("Application Support/loose.txt", b"loose");
+        let missing = support.join("zenith");
+        // The second root also lacks its parent, so the walk starts further up.
+        let prot = vec![missing.clone(), support.join("absent/zenith")];
+
+        // The existing parent is an ancestor, never a protected directory itself.
+        let ids = collect_protected_ids(&prot);
+        assert!(ids.complete && ids.dir_ids.is_empty() && ids.file_ids.is_empty());
+        let id = |p: &Path| stat_dev_ino(&std::fs::metadata(p).unwrap());
+        assert!(ids.ancestor_ids.contains(&id(&support)));
+        assert!(!ids.ancestor_ids.contains(&id(&sibling)));
+
+        let mut e = env_with_profile(HostProfile::with_protected_dirs(CapabilityProfile::Host, prot.clone()));
+        let mut open = |p: &Path, open_flags, flags| {
+            let hp = HostHostPath::from_utf8(&mut e.cx(), p.to_string_lossy().into_owned()).unwrap();
+            Host::open_host_path(&mut e.cx(), borrow(&hp), open_flags, flags).unwrap()
+        };
+        let (read, rw) = (DescriptorFlags::READ, DescriptorFlags::READ | DescriptorFlags::WRITE);
+        for dir in [&sibling, &sibling.join("nested"), &similar] {
+            open(dir, OpenFlags::DIRECTORY, read).unwrap_or_else(|m| panic!("{}: {m}", dir.display()));
+        }
+        for file in [&in_sibling, &in_parent] {
+            open(file, OpenFlags::empty(), rw).unwrap_or_else(|m| panic!("{}: {m}", file.display()));
+        }
+        for new in [sibling.join("new.txt"), support.join("new.txt")] {
+            open(&new, OpenFlags::CREATE, rw).unwrap_or_else(|m| panic!("{}: {m}", new.display()));
+        }
+        assert!(open(&support, OpenFlags::DIRECTORY, read).is_err(), "leads to the protected root");
+        assert!(open(&missing.join("keys"), OpenFlags::CREATE, rw).is_err());
+
+        assert!(open_user_file(&in_sibling, true, &prot).unwrap().parent.is_some());
+        write_atomic_blocking(&sibling.join("saved.txt"), b"x", 1, &prot).unwrap();
+        // The same on case-insensitive file systems.
+        for (path, protected) in [(&sibling, false), (&similar, false), (&support.join("ZENITH/keys"), true)] {
+            assert_eq!(is_path_protected_or_ancestor_with_case(path, &prot, true), protected);
+        }
+    }
+
+    #[test]
     fn wasi_open_at_blocks_protected_hardlinks_and_enforces_sandbox() {
         use wasi_fs_types::{DescriptorFlags as Wdf, ErrorCode, OpenFlags as Wof, PathFlags as Wpf};
 
@@ -2807,6 +2974,15 @@ mod tests {
         let _ = sub_file;
         assert!(open_at_sandboxed(&dir_fd, "ok.txt", Wpf::empty(), Wof::TRUNCATE, Wdf::READ | Wdf::WRITE, FsPerms::ReadWrite, &prot).is_ok());
         assert_eq!(std::fs::read(&ok_file).unwrap(), b"");
+
+        // Non-regular special file (FIFO): O_NONBLOCK prevents hang, rejected with ErrorCode::Invalid.
+        let fifo = std::ffi::CString::new(normal.join("pipe.fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            open_at_sandboxed(&dir_fd, "pipe.fifo", Wpf::empty(), Wof::empty(), Wdf::READ, FsPerms::ReadOnly, &prot),
+            Err(ErrorCode::Invalid)
+        ));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use minisign::{PublicKey, SecretKey, SignatureBox};
 use tar::{Archive, Builder, EntryType, Header};
+use zenith_keystore::fsutil::is_windows_reserved_device_name;
 
 use crate::cwasm_meta::open_regular_nofollow_read;
 use crate::manifest::Manifest;
@@ -182,6 +183,16 @@ fn validate_and_classify_path(raw: &[u8], is_dir: bool) -> Result<(String, PathR
                 "archive path `{s}` contains forbidden component `{seg}`"
             )));
         }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(PkgError::InvalidArchive(format!(
+                "archive path `{s}` contains component `{seg}` with trailing dot or space"
+            )));
+        }
+        if is_windows_reserved_device_name(seg) {
+            return Err(PkgError::InvalidArchive(format!(
+                "archive path `{s}` contains Windows reserved device name `{seg}`"
+            )));
+        }
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -250,6 +261,24 @@ fn check_prefix_collisions(files: &BTreeSet<String>, dirs: &BTreeSet<String>) ->
         }
     }
     Ok(())
+}
+
+/// Reject paths that only case tells apart: they name one file on the usual macOS and
+/// Windows file systems. Shared by `pack_bundle` and `verify_bundle`, so that every
+/// bundle that packs also installs.
+fn check_case_collisions(files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> Result<()> {
+    let fold = |paths: &BTreeSet<String>| -> Result<BTreeSet<String>> {
+        let mut folded = BTreeSet::new();
+        for path in paths {
+            if !folded.insert(path.to_lowercase()) {
+                return Err(PkgError::InvalidArchive(format!(
+                    "archive path `{path}` differs from another one only in case"
+                )));
+            }
+        }
+        Ok(folded)
+    };
+    check_prefix_collisions(&fold(files)?, &fold(dirs)?)
 }
 
 fn read_detached_signature(path: &Path) -> Result<SignatureBox> {
@@ -386,10 +415,15 @@ fn collect_assets(
             let rel = path.strip_prefix(root).map_err(|_| {
                 PkgError::InvalidArchive("asset path escaped assets directory".into())
             })?;
-            let rel_str = rel
-                .to_str()
-                .ok_or_else(|| PkgError::InvalidArchive("asset path is not valid UTF-8".into()))?;
-            let normalized = format!("assets/{rel_str}");
+            // Archive paths use `/` on every OS.
+            let mut normalized = String::from("assets");
+            for comp in rel {
+                let comp = comp
+                    .to_str()
+                    .ok_or_else(|| PkgError::InvalidArchive("asset path is not valid UTF-8".into()))?;
+                normalized.push('/');
+                normalized.push_str(comp);
+            }
             validate_and_classify_path(normalized.as_bytes(), false)?;
             out.insert(normalized, path);
         } else {
@@ -442,6 +476,7 @@ pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
     let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|_| PkgError::InvalidManifest("manifest.toml is not valid UTF-8".into()))?;
     let manifest = Manifest::from_toml_str(manifest_str)?;
+    manifest.validate_new_bundle()?;
 
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut entry_count = 2usize; // manifest.toml + app.wasm
@@ -465,6 +500,8 @@ pub fn pack_bundle(input: &PackInput<'_>) -> Result<PackSummary> {
         .cloned()
         .collect();
     manifest.validate_against_assets(&asset_keys)?;
+    // Bundles get no directory entries, only files.
+    check_case_collisions(&asset_keys, &BTreeSet::new())?;
 
     // Compute hashes & canonical digest.
     let mut digest_entries: BTreeMap<String, (u64, String)> = BTreeMap::new();
@@ -766,6 +803,7 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
     let decompressed_bytes = capped_stream.bytes_read();
 
     check_prefix_collisions(&file_paths, &dir_paths)?;
+    check_case_collisions(&file_paths, &dir_paths)?;
 
     let manifest_bytes = manifest_bytes
         .ok_or_else(|| PkgError::InvalidArchive("archive is missing `manifest.toml`".into()))?;
@@ -776,6 +814,7 @@ pub fn verify_bundle(bundle_path: &Path, opts: &VerifyOptions) -> Result<Verifie
     let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|_| PkgError::InvalidManifest("manifest.toml is not valid UTF-8".into()))?;
     let manifest = Manifest::from_toml_str(manifest_str)?;
+    manifest.validate_new_bundle()?;
     manifest.validate_against_assets(&file_paths)?;
 
     let (canonical_digest, content_blake3) = build_canonical_content_digest(&entries);
@@ -1351,5 +1390,162 @@ icon = "assets/icon.png"
         assert!(verify_bundle(&p_dup_dir, &opts).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_case_collisions_and_windows_invalid_asset_names() {
+        for bad in [
+            "assets/CON",
+            "assets/con.png",
+            "assets/NUL.tar.gz",
+            "assets/aux/icon.png",
+            "assets/COM1.txt",
+            "assets/lpt9",
+            "assets/PRN .png",
+            "assets/CONIN$",
+            "assets/COM\u{b9}.txt",
+            "assets/trailing.",
+            "assets/trailing ",
+            "assets/sub./icon.png",
+            "assets/sub /icon.png",
+        ] {
+            assert!(
+                validate_and_classify_path(bad.as_bytes(), false).is_err(),
+                "archive path `{bad}` must be rejected"
+            );
+        }
+        assert!(validate_and_classify_path(b"assets/console.png", false).is_ok());
+        assert!(validate_and_classify_path(b"assets/com10.txt", false).is_ok());
+
+        let dir = make_temp_dir("case-collision");
+        let opts = VerifyOptions {
+            allow_unsigned: true,
+            ..Default::default()
+        };
+
+        // File-file case collision: assets/Icon.png vs assets/icon.png
+        let p_files = dir.join("case-files.zenith");
+        build_raw_bundle(&p_files, |b| {
+            append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
+            append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
+            append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
+            append_tar_bytes(b, "assets/Icon.png", b"PNG2").unwrap();
+        });
+        assert!(verify_bundle(&p_files, &opts).is_err());
+
+        // Dir-file case collision: assets/Foo/ vs assets/foo
+        let p_dir_file = dir.join("case-dir-file.zenith");
+        build_raw_bundle(&p_dir_file, |b| {
+            append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
+            append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
+            append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
+            append_custom_header(b, "assets/Foo/", EntryType::Directory, &[], None);
+            append_tar_bytes(b, "assets/foo", b"file").unwrap();
+        });
+        assert!(verify_bundle(&p_dir_file, &opts).is_err());
+
+        // Dir-dir case collision: assets/Sub/ vs assets/sub/
+        let p_dirs = dir.join("case-dirs.zenith");
+        build_raw_bundle(&p_dirs, |b| {
+            append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
+            append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
+            append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
+            append_custom_header(b, "assets/Sub/", EntryType::Directory, &[], None);
+            append_custom_header(b, "assets/sub/", EntryType::Directory, &[], None);
+        });
+        assert!(verify_bundle(&p_dirs, &opts).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_name_commands_are_refused_in_new_bundles() {
+        let dir = make_temp_dir("command");
+        let manifest = |cmd: &str| format!("{}[integration]\ncommand = \"{cmd}\"\n", valid_manifest());
+        let (manifest_path, wasm_path) = (dir.join("manifest.toml"), dir.join("app.wasm"));
+        let assets = dir.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(&wasm_path, b"wasm").unwrap();
+        fs::write(assets.join("icon.png"), b"PNG").unwrap();
+        for (cmd, ok) in [("con.app", false), ("viewer.", false), ("viewer", true)] {
+            fs::write(&manifest_path, manifest(cmd)).unwrap();
+            let packed = pack_bundle(&PackInput {
+                manifest_path: &manifest_path,
+                wasm_path: &wasm_path,
+                assets_dir: Some(&assets),
+                output_path: &dir.join("packed.zenith"),
+                sign_key: None,
+                pub_key: None,
+            });
+            assert_eq!(packed.is_ok(), ok, "pack {cmd}");
+
+            let raw = dir.join("raw.zenith");
+            build_raw_bundle(&raw, |b| {
+                append_tar_bytes(b, "manifest.toml", manifest(cmd).as_bytes()).unwrap();
+                append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
+                append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
+            });
+            let opts = VerifyOptions { allow_unsigned: true, ..Default::default() };
+            assert_eq!(verify_bundle(&raw, &opts).is_ok(), ok, "verify {cmd}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_rejects_case_colliding_assets() {
+        // The rule itself, on every OS.
+        let set = |paths: &[&str]| -> BTreeSet<String> { paths.iter().map(|p| p.to_string()).collect() };
+        let none = BTreeSet::new();
+        for files in [
+            &["assets/Icon.png", "assets/icon.png"][..],
+            &["assets/\u{c4}.png", "assets/\u{e4}.png"],
+            &["assets/Foo/a.txt", "assets/foo"],
+            &["assets/Foo", "assets/foo/sub/a.txt"],
+        ] {
+            assert!(check_case_collisions(&set(files), &none).is_err(), "{files:?}");
+        }
+        assert!(check_case_collisions(&set(&["assets/foo"]), &set(&["assets/Foo"])).is_err());
+        // One directory in two spellings merges without losing a file.
+        assert!(check_case_collisions(&set(&["assets/Foo/a.txt", "assets/foo/b.txt"]), &none).is_ok());
+
+        // `pack_bundle` applies it, before it writes anything.
+        for (tag, first, second, collides) in [
+            ("files", "Logo.png", "logo.png", true),
+            ("file-dir", "Foo/a.txt", "foo", true),
+            ("distinct", "Foo/a.txt", "bar", false),
+        ] {
+            let dir = make_temp_dir(&format!("pack-case-{tag}"));
+            let (manifest_path, wasm_path) = (dir.join("manifest.toml"), dir.join("app.wasm"));
+            let assets = dir.join("assets");
+            fs::create_dir_all(assets.join("Foo")).unwrap();
+            fs::write(&manifest_path, valid_manifest()).unwrap();
+            fs::write(&wasm_path, b"wasm").unwrap();
+            fs::write(assets.join("icon.png"), b"PNG").unwrap();
+            fs::write(assets.join(first), b"1").unwrap();
+            if collides && assets.join(second).exists() || fs::write(assets.join(second), b"2").is_err() {
+                // A case-insensitive file system cannot hold both.
+                fs::remove_dir_all(&dir).unwrap();
+                continue;
+            }
+
+            let bundle = dir.join("app.zenith");
+            let packed = pack_bundle(&PackInput {
+                manifest_path: &manifest_path,
+                wasm_path: &wasm_path,
+                assets_dir: Some(&assets),
+                output_path: &bundle,
+                sign_key: None,
+                pub_key: None,
+            });
+            if collides {
+                assert!(matches!(packed, Err(PkgError::InvalidArchive(_))), "{tag}");
+                assert!(!bundle.exists(), "{tag}");
+            } else {
+                packed.unwrap();
+                let opts = VerifyOptions { allow_unsigned: true, ..Default::default() };
+                verify_bundle(&bundle, &opts).unwrap();
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

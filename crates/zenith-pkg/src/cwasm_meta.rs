@@ -1,10 +1,11 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, Mac};
 use zenith_keystore::Key;
+use zenith_keystore::fsutil::{MAX_CWASM_BYTES, MAX_CWASM_META_BYTES, read_cache_file};
 use sha2::{Digest, Sha256};
 
 use crate::paths::write_file_atomic;
@@ -258,9 +259,15 @@ pub fn verify_cwasm_meta(
     expect_wasm_blake3: Option<&str>,
 ) -> Result<VerifiedCwasmMeta> {
     let meta_path = sidecar_path(cwasm_path);
-    let meta_text = fs::read_to_string(&meta_path).map_err(|e| {
+    let meta_bytes = read_cache_file(&meta_path, MAX_CWASM_META_BYTES).map_err(|e| {
         PkgError::MetaVerify(format!(
             "cannot read sidecar `{}`: {e}",
+            meta_path.display()
+        ))
+    })?;
+    let meta_text = String::from_utf8(meta_bytes).map_err(|_| {
+        PkgError::MetaVerify(format!(
+            "sidecar `{}` is not valid UTF-8",
             meta_path.display()
         ))
     })?;
@@ -404,7 +411,9 @@ pub fn verify_cwasm_meta(
     mac.verify_slice(&meta_hmac_bytes)
         .map_err(|_| PkgError::MetaVerify("meta_hmac verification failed".into()))?;
 
-    let cwasm_bytes = fs::read(cwasm_path)?;
+    let cwasm_bytes = read_cache_file(cwasm_path, MAX_CWASM_BYTES).map_err(|e| {
+        PkgError::MetaVerify(format!("cannot read `{}`: {e}", cwasm_path.display()))
+    })?;
     if cwasm_bytes.len() != cwasm_len {
         return Err(PkgError::MetaVerify(format!(
             "cwasm_len mismatch: meta={cwasm_len}, actual={}",
@@ -478,6 +487,8 @@ pub fn compute_aot_cache_key(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
