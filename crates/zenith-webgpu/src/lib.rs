@@ -7,6 +7,8 @@
 //! * Upstream issue #152: unhandled `request-device` errors map to `OperationError` (no trap).
 //! * `Buffer.buffer_id` is `Arc<Owned<BufferId>>` so `gpu-bridge.read-buffer-to-blob` can keep a
 //!   buffer alive across its async map callback.
+//! * `Buffer.map_lock` holds a mapping generation, raised by `unmap`, `destroy` and every accepted
+//!   `map-async`, so a stale `read-buffer-to-blob` callback never touches a newer mapping.
 //! * [`SwapchainTracker`] revokes passes / encoders / command buffers that still reference the
 //!   lent swapchain view when `app::draw` returns or traps.
 //! * [`host`] exposes typed table helpers for `zenith-host`'s `gpu-bridge`.
