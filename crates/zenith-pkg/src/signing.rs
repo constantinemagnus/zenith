@@ -196,7 +196,7 @@ pub fn verify_content_digest(
     Ok(actual_comment)
 }
 
-/// Read a password from stdin, disabling terminal echo on Unix when stdin is a TTY.
+/// Read a password from stdin, disabling terminal echo when stdin is a TTY/console.
 pub fn prompt_password(prompt: &str) -> Result<String> {
     use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -237,7 +237,61 @@ pub fn prompt_password(prompt: &str) -> Result<String> {
         res?;
         Ok(line.trim_end_matches(['\r', '\n']).to_string())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Console::{
+            CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            SetConsoleMode,
+        };
+
+        struct ConsoleEchoGuard {
+            handle: HANDLE,
+            orig_mode: CONSOLE_MODE,
+        }
+        impl Drop for ConsoleEchoGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.handle` was obtained from `GetStdHandle(STD_INPUT_HANDLE)`
+                // and `self.orig_mode` was retrieved by `GetConsoleMode`.
+                let _ = unsafe { SetConsoleMode(self.handle, self.orig_mode) };
+            }
+        }
+
+        // SAFETY: `STD_INPUT_HANDLE` is a valid standard-handle selector.
+        let console = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.ok().and_then(|handle| {
+            if handle.is_invalid() {
+                return None;
+            }
+            let mut orig_mode = CONSOLE_MODE(0);
+            // SAFETY: `handle` is valid and `orig_mode` is a valid out-pointer.
+            unsafe { GetConsoleMode(handle, &mut orig_mode) }.ok()?;
+            Some((handle, orig_mode))
+        });
+        // Not a console: nothing echoes, so just read. But never read a passphrase from
+        // a console that keeps showing it.
+        let guard = match console {
+            None => None,
+            Some((handle, orig_mode)) => {
+                let noecho = CONSOLE_MODE(orig_mode.0 & !ENABLE_ECHO_INPUT.0);
+                // SAFETY: `handle` is a valid console input handle.
+                if let Err(e) = unsafe { SetConsoleMode(handle, noecho) } {
+                    eprintln!();
+                    return Err(PkgError::Signing(format!(
+                        "cannot hide the passphrase on this console: {e}"
+                    )));
+                }
+                Some(ConsoleEchoGuard { handle, orig_mode })
+            }
+        };
+
+        let mut line = String::new();
+        let res = stdin.lock().read_line(&mut line);
+        drop(guard);
+        eprintln!();
+        res?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut line = String::new();
         stdin.lock().read_line(&mut line)?;

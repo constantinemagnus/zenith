@@ -58,7 +58,8 @@ Options:
                              exceeded N MiB (default min(32, hard cap); max = hard cap)
   --open PATH                deliver PATH as `file-opened` before the first update
                              (repeatable; must be an existing regular file)
-  --skip-meta-check          TEST ONLY: skip sidecar validation (Wasmtime's own check still runs)
+  --skip-meta-check          TEST ONLY, refused by release builds: skip sidecar validation
+                             (Wasmtime's own check still runs)
 
 Guest args after `--` are passed through as WASI argv; any of them that is not a
 flag or a number and names an existing regular file is also delivered as
@@ -119,7 +120,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Opts> {
             "--open" => opts.open.push(PathBuf::from(
                 it.next().ok_or_else(|| format_err!("{a} needs a value"))?,
             )),
+            #[cfg(debug_assertions)]
             "--skip-meta-check" => opts.skip_meta_check = true,
+            #[cfg(not(debug_assertions))]
+            "--skip-meta-check" => bail!("--skip-meta-check is only available in debug builds"),
             "--check-only" => opts.check_only = true,
             "--workers" => opts.workers = Some(parse_workers(num(&a, it.next())?)?),
             "--worker-hard-cap-mib" => {
@@ -263,11 +267,15 @@ fn typecheck_app_exports(pre: &wasmtime::component::InstancePre<state::HostState
 }
 
 fn check_only(opts: &Opts) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let skip_meta_check = opts.skip_meta_check;
+    #[cfg(not(debug_assertions))]
+    let skip_meta_check = false;
     let verified = meta::verify_for_host(
         &opts.cwasm,
         opts.expect_compat_hash.as_deref(),
         opts.expect_wasm_blake3.as_deref(),
-        opts.skip_meta_check,
+        skip_meta_check,
     )?;
     let engine = runner::build_engine_with(runner::EngineOpts {
         debug_symbols: verified.as_ref().is_some_and(|a| a.meta.debug_symbols),
@@ -275,7 +283,10 @@ fn check_only(opts: &Opts) -> Result<()> {
     })?;
     let component = match &verified {
         Some(artifact) => meta::deserialize_verified(&engine, artifact, &opts.cwasm)?,
+        #[cfg(debug_assertions)]
         None => meta::load_unverified_test_only(&engine, &opts.cwasm)?,
+        #[cfg(not(debug_assertions))]
+        None => unreachable!("verify_for_host never skips verification in release builds"),
     };
     runner::validate_expected_world(opts.expect_world, worker::exports_worker_entry(&component))?;
     let linker = runner::build_linker(&engine)?;
@@ -405,7 +416,11 @@ fn host_args() -> Result<Vec<String>> {
 fn main() -> ExitCode {
     startup::init();
     let result = host_args().and_then(parse_args).and_then(|mut opts| {
-        if !opts.skip_meta_check {
+        #[cfg(debug_assertions)]
+        let prefetch = !opts.skip_meta_check;
+        #[cfg(not(debug_assertions))]
+        let prefetch = true;
+        if prefetch {
             meta::prefetch_hmac_key();
         }
         opts.resolve_startup_files()?;
@@ -636,7 +651,9 @@ mod tests {
         assert_eq!(opts.profile, CapabilityProfile::Strict);
         assert_eq!(opts.app_id(), "dev.example.viewer");
         assert_eq!(opts.worker_hard_cap_mib, Some(64));
-        assert!(opts.no_clipboard && opts.no_workers && !opts.skip_meta_check);
+        assert!(opts.no_clipboard && opts.no_workers);
+        #[cfg(debug_assertions)]
+        assert!(!opts.skip_meta_check);
         assert_eq!(opts.guest_args, args(&user));
 
         assert!(l.run(&[]).unwrap().guest_args.is_empty());

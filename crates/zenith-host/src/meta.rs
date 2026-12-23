@@ -17,7 +17,6 @@
 //! The key comes from the OS keyring or a `0600` file; see `zenith-keystore` for
 //! the rules. [`prefetch_hmac_key`] starts that lookup on a background thread.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -49,7 +48,9 @@ const EXPECTED_KEYS: [&str; 12] = [
     "meta_hmac",
 ];
 
-use zenith_keystore::fsutil::non_empty_abs_env;
+use zenith_keystore::fsutil::{
+    MAX_CWASM_BYTES, MAX_CWASM_META_BYTES, non_empty_abs_env, read_cache_file,
+};
 pub use zenith_keystore::fsutil::{zenith_cache_dir, zenith_data_dir};
 
 /// All directories Zenith treats as self-protected under `--profile host` and
@@ -196,8 +197,10 @@ pub fn verify_with_key(
     key: impl FnOnce() -> Result<Key>,
 ) -> Result<VerifiedArtifact> {
     let meta_path = sidecar_path(cwasm);
-    let text = fs::read_to_string(&meta_path)
+    let meta_bytes = read_cache_file(&meta_path, MAX_CWASM_META_BYTES)
         .map_err(|e| format_err!("cannot read sidecar {}: {e}", meta_path.display()))?;
+    let text = String::from_utf8(meta_bytes)
+        .map_err(|_| format_err!("meta: {} is not valid UTF-8", meta_path.display()))?;
 
     if text.contains('\r') {
         bail!("meta: CR / CRLF line endings are not allowed in {}", meta_path.display());
@@ -232,8 +235,8 @@ pub fn verify_with_key(
         values[idx] = v;
     }
 
-    let cwasm_bytes =
-        fs::read(cwasm).map_err(|e| format_err!("cannot read {}: {e}", cwasm.display()))?;
+    let cwasm_bytes = read_cache_file(cwasm, MAX_CWASM_BYTES)
+        .map_err(|e| format_err!("cannot read {}: {e}", cwasm.display()))?;
     let actual_sha = Sha256::digest(&cwasm_bytes);
 
     // Constant-time HMAC-SHA256 verification over the exact UTF-8 bytes of the
@@ -356,10 +359,15 @@ pub fn verify_for_host(
     skip_meta_check: bool,
 ) -> Result<Option<VerifiedArtifact>> {
     if skip_meta_check {
-        eprintln!(
-            "zenith-host: WARNING --skip-meta-check: sidecar NOT verified (test-only; Wasmtime's built-in check still applies)"
-        );
-        return Ok(None);
+        #[cfg(debug_assertions)]
+        {
+            eprintln!(
+                "zenith-host: WARNING --skip-meta-check: sidecar NOT verified (test-only; Wasmtime's built-in check still applies)"
+            );
+            return Ok(None);
+        }
+        #[cfg(not(debug_assertions))]
+        bail!("--skip-meta-check is disabled in release builds");
     }
     let artifact = verify(cwasm, expect_compat_hash, expect_wasm_blake3)?;
     eprintln!(
@@ -390,10 +398,11 @@ pub fn deserialize_verified(
 }
 
 /// TEST-ONLY: load an unverified `.cwasm` into memory when `--skip-meta-check`
-/// is explicitly passed.
+/// is explicitly passed (debug builds only).
+#[cfg(debug_assertions)]
 pub fn load_unverified_test_only(engine: &Engine, cwasm: &Path) -> Result<Component> {
-    let bytes =
-        fs::read(cwasm).map_err(|e| format_err!("cannot read {}: {e}", cwasm.display()))?;
+    let bytes = read_cache_file(cwasm, MAX_CWASM_BYTES)
+        .map_err(|e| format_err!("cannot read {}: {e}", cwasm.display()))?;
     // SAFETY: Test-only `--skip-meta-check` path explicitly opted out of
     // sidecar authentication. Reading once into memory still avoids a reopen
     // TOCTOU race and Wasmtime validates its embedded engine header.
@@ -405,6 +414,7 @@ pub fn load_unverified_test_only(engine: &Engine, cwasm: &Path) -> Result<Compon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);

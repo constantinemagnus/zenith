@@ -4,7 +4,7 @@ use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,7 +101,8 @@ pub fn zenith_bin_dir() -> Option<PathBuf> {
 
 /// Whether Windows maps `name` to a reserved DOS device (`NUL`, `com1`, `NUL.txt`,
 /// `Aux.`, `CON .log`, `COM¹`, etc.). Single canonical definition shared by
-/// `zenith-host` (`host_fs_windows`) and `zenith-pkg` (`os_integration::windows`).
+/// `zenith-host` (`host_fs_windows`) and `zenith-pkg` (`archive`, `manifest`,
+/// `os_integration::windows`).
 pub fn is_windows_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
@@ -120,6 +121,56 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
         (digits.next(), digits.next()),
         (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
     )
+}
+
+/// Upper size cap for `.cwasm.meta` sidecar files (canonical 12-line ASCII format).
+pub const MAX_CWASM_META_BYTES: u64 = 16 * 1024;
+/// Upper size cap for `.cwasm` files, which are read into memory.
+pub const MAX_CWASM_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Read a `.cwasm` or `.cwasm.meta` of at most `max_bytes`. Refuses links and anything
+/// else that is not a regular file, and never blocks on a FIFO. Single definition
+/// shared by `zenith-host` (`meta`) and `zenith-pkg` (`cwasm_meta`).
+///
+/// Not for users' files: on Windows this refuses every reparse point, including those
+/// of filter drivers (OneDrive, deduplication).
+pub fn read_cache_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    let regular = meta.is_file();
+    // The flag opens a link itself instead of failing, and `is_file` is true for
+    // reparse points that are not links.
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        regular && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    if !regular {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("larger than {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Build a unique sibling temp path in `target`'s parent directory.
@@ -234,5 +285,42 @@ impl FileLock {
 impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_reader_refuses_links_non_files_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("zenith-fsutil-{}", next_tmp_suffix()));
+        fs::create_dir(&dir).unwrap();
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        fs::write(&real, b"12345678").unwrap();
+
+        assert_eq!(read_cache_file(&real, 8).unwrap(), b"12345678");
+        assert_eq!(read_cache_file(&real, 7).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_cache_file(&dir.join("none"), 8).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(read_cache_file(&dir, 8).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_cache_file(&link, 8).is_err());
+
+            let fifo = dir.join("fifo");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(read_cache_file(&fifo, 8).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        // Needs Developer Mode or elevation; skip the check without it.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
+            assert_eq!(read_cache_file(&link, 8).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

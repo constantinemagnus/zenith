@@ -323,7 +323,7 @@ command = "my-app"
 | `runtime.world` | `"desktop-with-workers"` | Or `"desktop"`. Must match what the component exports |
 | `runtime.min_host` | none | `MAJOR.MINOR.PATCH`, not newer than the host (`0.1.0`) |
 | `runtime.worker_memory_mib` | `128` | `16` to `512` |
-| `integration.command` | none | Launcher name in `~/.local/bin`: at most 64 of `a-z 0-9 . _ -`, starting with a letter or digit, no `..` |
+| `integration.command` | none | Launcher name in `~/.local/bin`: at most 64 of `a-z 0-9 . _ -`, starting with a letter or digit, no `..`, no trailing `.`, not a Windows device name (`con`, `com1.tool`) |
 | `integration.categories` | `[]` | Desktop menu categories: ASCII letters, digits, `-`; at most 64 characters |
 | `integration.mime_types` | `[]` | `type/subtype`; written to the `.desktop` file |
 | `integration.extensions` | `[]` | No leading dot, at most 32 characters. Validated, but not used on Linux: file associations come from `mime_types` |

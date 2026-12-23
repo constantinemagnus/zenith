@@ -42,6 +42,7 @@ pub struct Opts {
     pub no_clipboard: bool,
     pub no_workers: bool,
     pub inject_smoke_events: bool,
+    #[cfg(debug_assertions)]
     pub skip_meta_check: bool,
     pub check_only: bool,
     /// `--workers N` (validated 1..=MAX_WORKERS); `None` -> `default_workers()`.
@@ -168,11 +169,15 @@ pub fn start_session(
     startup::mark(Phase::LoadStart);
     // Verify `.cwasm.meta` v2 and snapshot `.cwasm` bytes BEFORE creating the Engine
     // so `debug_symbols` matches the artifact and deserialization has zero TOCTOU.
+    #[cfg(debug_assertions)]
+    let skip_meta_check = opts.skip_meta_check;
+    #[cfg(not(debug_assertions))]
+    let skip_meta_check = false;
     let verified = crate::meta::verify_for_host(
         &opts.cwasm,
         opts.expect_compat_hash.as_deref(),
         opts.expect_wasm_blake3.as_deref(),
-        opts.skip_meta_check,
+        skip_meta_check,
     )?;
     startup::mark(Phase::MetaVerified);
     let debug_symbols = verified.as_ref().is_some_and(|a| a.meta.debug_symbols);
@@ -211,7 +216,10 @@ pub fn start_session(
     startup::mark(Phase::EngineBuilt);
     let component = match &verified {
         Some(artifact) => crate::meta::deserialize_verified(&engine, artifact, &opts.cwasm)?,
+        #[cfg(debug_assertions)]
         None => crate::meta::load_unverified_test_only(&engine, &opts.cwasm)?,
+        #[cfg(not(debug_assertions))]
+        None => unreachable!("verify_for_host never skips verification in release builds"),
     };
     startup::mark(Phase::ComponentDeserialized);
     let (poll_notifier, poll_thread) = PollThread::spawn(Arc::clone(&gpu.global))?;
