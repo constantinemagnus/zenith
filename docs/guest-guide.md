@@ -337,34 +337,36 @@ Request the least you need: the user sees these before installing, and changing 
 on update.
 
 Bundle limits: 128 MiB compressed, 256 MiB unpacked, 128 MiB per file, 1 MiB manifest, 2048
-entries. Only `manifest.toml`, `app.wasm`, `assets/**` and the signature files are allowed. Links,
-device nodes and precompiled `.cwasm` files are rejected.
+entries. Only `manifest.toml`, `app.wasm`, `assets/**` and `app.zsig` (the signature, written by
+`zenith pack`) are allowed. Links, device nodes and precompiled `.cwasm` files are rejected.
 
 ## 10. Sign, publish, update
 
 Create a key once:
 
 ```sh
-zenith keygen --secret ~/keys/my-app.key --pub ~/keys/my-app.pub
+zenith keygen --secret ~/keys/my-app.zkey --pub ~/keys/my-app.zpub
 ```
 
 It asks for a passphrase; an empty one leaves the key unencrypted (`--no-password` skips the
-question, for CI). Without paths, the files go to `~/.local/share/zenith/keys/publisher.{key,pub}`.
+question, for CI). Without paths, the files go to `~/.local/share/zenith/keys/publisher.{zkey,zpub}`.
 
 **Back up the secret key.** Installed copies are pinned to it. If you lose it, or someone else gets
 it, every user must accept a new key with `--trust-new-key`. There is no revocation.
 
 ```sh
 zenith pack . --wasm target/wasm32-wasip3/release/my_app.wasm \
-    -o my-app-0.1.0.zenith --sign-key ~/keys/my-app.key
+    -o my-app-0.1.0.zenith --sign-key ~/keys/my-app.zkey
 zenith inspect my-app-0.1.0.zenith
 ```
 
-`pack` takes `manifest.toml` and, if present, `assets/` from the given directory.
+`pack` takes `manifest.toml` and, if present, `assets/` from the given directory. The signature and
+your public key go into the bundle as `app.zsig`.
 
-To publish, host the `.zenith` file anywhere; there is no registry. Publish your public key, or its
-fingerprint from `zenith inspect`, somewhere independent of the download, so that a first install
-can check it with `zenith install my-app-0.1.0.zenith --pubkey my-app.pub`.
+To publish, host the `.zenith` file anywhere; there is no registry. Publish `my-app.zpub` somewhere
+independent of the download, so that a first install can check it with
+`zenith install my-app-0.1.0.zenith --pubkey my-app.zpub`. You can also publish the key ID, for users
+to compare with the one Zenith shows: the key's full BLAKE3 fingerprint, 64 hex digits.
 
 To release an update, raise `app.version`, pack with the same key, and have users run
 `zenith update <bundle>`. Zenith does not look for updates and does not compare versions: an older

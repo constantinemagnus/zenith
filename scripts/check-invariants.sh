@@ -63,6 +63,19 @@ if [ "$FOUND_HOST" -eq 0 ]; then
     echo "NOTE: no release zenith-host built; built-binary Cranelift check skipped"
 fi
 
+# 1c. No signing, key-derivation or TOML crates in zenith-host (DEC-025): bundles are verified by
+# zenith-cli. Exact crate names, because the host may use e.g. chacha20 through other crates.
+HOST_BANNED='(^|[[:space:]])(zenith-pkg|minisign|ed25519-compact|ed25519|ed25519-dalek|chacha20poly1305|poly1305|aead|scrypt|salsa20|pbkdf2|toml|toml_parser|toml_writer|toml_edit|rpassword|rtoolbox)[[:space:]]v'
+if ! HOST_TREE="$(cargo tree -p zenith-host 2>&1)"; then
+    fail "cargo tree -p zenith-host failed"
+    echo "$HOST_TREE" >&2
+elif echo "$HOST_TREE" | grep -E "$HOST_BANNED" >/dev/null; then
+    fail "zenith-host links signing or TOML crates!"
+    echo "$HOST_TREE" | grep -E "$HOST_BANNED" >&2
+else
+    pass "zenith-host has zero signing/TOML crates"
+fi
+
 # 2. No naga or wgpu-core in any guest/ or examples/ wasm32-wasip3 crate
 # (wgpu-types 30.0 unconditionally pulls tiny 642-line enum crate naga-types; match exact crate names)
 for manifest in guest/*/Cargo.toml examples/*/Cargo.toml; do

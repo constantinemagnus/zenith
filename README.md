@@ -75,9 +75,9 @@ command = "hud-demo"
 EOF
 
 # Sign, pack, install, run
-zenith keygen --secret demo.key --pub demo.pub
-zenith pack . -o hud-demo.zenith --sign-key demo.key
-zenith install hud-demo.zenith --pubkey demo.pub
+zenith keygen --secret demo.zkey --pub demo.zpub
+zenith pack . -o hud-demo.zenith --sign-key demo.zkey
+zenith install hud-demo.zenith --pubkey demo.zpub
 zenith run dev.zenith.hud-demo      # or: hud-demo
 zenith uninstall dev.zenith.hud-demo --purge
 ```
@@ -100,7 +100,7 @@ Every bundle declares a filesystem profile in its manifest, shown before install
 Across all profiles:
 
 - **Offline and isolated from your shell.** No network sockets, no DNS, no spawning processes, and no environment variables. Apps can never touch Zenith's own data or cache directories (so opening a file directly inside `$HOME` does not grant access to `$HOME`). Clipboard is allowed unless the manifest sets `clipboard = false`. Memory is capped (256 MiB UI, 128–512 MiB per worker), though CPU and GPU time are not.
-- **Signed bundles.** Packages are signed with minisign Ed25519 keys using trust-on-first-use: `zenith install` rejects unsigned bundles unless `--unsigned` is passed, and `zenith update` pins the original signer.
+- **Signed bundles.** Packages carry an Ed25519 signature in Zenith's own `.zsig` format, which leaves room for other algorithms later. Trust is on first use: `zenith install` rejects unsigned bundles unless `--unsigned` is passed and pins the signer, and `zenith update` rejects any other signer unless `--trust-new-key` is passed.
 - **Authenticated native cache.** Locally compiled `.cwasm` files are verified with HMAC-SHA256 before loading, using a per-user key stored in your OS keyring (with a `0600` file fallback if no keyring is available).
 
 This stops nosy apps and catches tampered bundles or caches, but it is not a boundary against another process already running as your user. See [docs/threat-model.md](docs/threat-model.md) for full details on keyring fallbacks, TOFU edge cases, and threat boundaries.
