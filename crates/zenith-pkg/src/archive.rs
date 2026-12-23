@@ -968,7 +968,10 @@ mod tests {
     use super::*;
     use std::slice::from_ref;
 
-    use crate::zsig::{SignatureEntry, Suite, ZsigDocument, derive_key_id, parse_zsig_bytes};
+    use crate::zsig::{
+        SignatureEntry, Suite, TofuChange, TofuOutcome, ZsigDocument, build_signing_transcript,
+        derive_key_id, parse_zsig_bytes,
+    };
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zenith-arch-test-{tag}-{}", std::process::id()));
@@ -1011,7 +1014,7 @@ mod tests {
             build_raw_bundle(&bundle, |b| {
                 append_tar_bytes(b, "app.wasm", b"wasm").unwrap();
                 append_tar_bytes(b, "assets/icon.png", b"PNG").unwrap();
-                append_tar_bytes(b, "manifest.toml", valid_manifest().as_bytes()).unwrap();
+                append_tar_bytes(b, "manifest.toml", &fs::read(self.dir.join("manifest.toml")).unwrap()).unwrap();
                 for (path, bytes) in extra {
                     append_tar_bytes(b, path, bytes).unwrap();
                 }
@@ -1490,6 +1493,126 @@ icon = "assets/icon.png"
         let same_suite = [key(Suite::Ed25519), key(Suite::Ed25519)];
         assert_err(f.pack("refused.zenith", &same_suite, &[]), "duplicate signature suite");
         assert!(!bundle.exists());
+    }
+
+    /// The life of one app: every release is packed, verified and held against the pin that
+    /// the releases before it left behind.
+    #[test]
+    fn pins_ratchet_over_the_releases_of_an_app() {
+        let f = PackFixture::new("ratchet");
+        let set_version = |ver: &str| {
+            let manifest = valid_manifest().replace("1.0.0", ver);
+            assert!(manifest.contains(&format!("version = \"{ver}\"")));
+            fs::write(f.dir.join("manifest.toml"), manifest).unwrap();
+        };
+        let seed = [0x21; 32];
+        let ed = || SigningKey::from_secret_bytes(Suite::Ed25519, &seed).unwrap();
+        let second = || SigningKey::from_secret_bytes(Suite::TestSuite2, &[0x22; 32]).unwrap();
+        let rotated = || SigningKey::from_secret_bytes(Suite::TestSuite2, &[0x23; 32]).unwrap();
+        let pin = |key: &SigningKey| PinnedSigner {
+            suite: key.public_key().suite().into(),
+            key_id: key.public_key().key_id_hex(),
+        };
+        // What `zenith update` does: verify, then compare the signers with the pin.
+        let release = |ver: &str, keys: &[SigningKey]| {
+            set_version(ver);
+            let (bundle, _) = f.pack(&format!("{ver}.zenith"), keys, &[]).unwrap();
+            let verified = verify_bundle(&bundle, &VerifyOptions::default()).unwrap();
+            assert_eq!(verified.manifest.app.version, ver);
+            (bundle, verified.signature.unwrap().verified)
+        };
+        let update = |pinned: &[PinnedSigner], set: &VerifiedSignatureSet, trust| {
+            evaluate_tofu_update(APP, pinned, Some(set), trust)
+        };
+        let verify_pinned = |bundle: &Path, pinned: &[PinnedSigner]| {
+            let opts = VerifyOptions { pinned_signers: pinned.to_vec(), ..unsigned_ok() };
+            verify_bundle(bundle, &opts)
+        };
+        let (pin_ed, pin_both) = (vec![pin(&ed())], vec![pin(&ed()), pin(&second())]);
+
+        // v1: the first signed release is pinned.
+        let (_, set) = release("1.0.0", &[ed()]);
+        let first = update(&[], &set, false).unwrap();
+        assert_eq!(first, TofuOutcome { change: TofuChange::UnsignedToSigned, pinned: pin_ed.clone() });
+
+        // v2: an unknown suite joins. Ed25519 covers it, but nobody verified it.
+        set_version("2.0.0");
+        let unsigned = verify_bundle(&f.raw("2.0.0-unsigned.zenith", &[]), &unsigned_ok()).unwrap();
+        let content = build_canonical_content_digest(&unsigned.entries);
+        let mut doc = sign_bundle_transcript(&[ed()], APP, "2.0.0", &content).unwrap();
+        let (suite, pubkey) = ("ml-dsa-65".to_string(), vec![7; 1952]);
+        let key_id = derive_key_id(&suite, &pubkey);
+        doc.signatures.push(SignatureEntry { suite, key_id, pubkey, sig: vec![9; 3309] });
+        let signers: Vec<_> = doc.signatures.iter().map(|e| (e.suite.as_str(), e.key_id)).collect();
+        let transcript = build_signing_transcript(APP, "2.0.0", &content, &signers).unwrap();
+        let raw_key = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed));
+        doc.signatures[0].sig = raw_key.sk.sign(&transcript, None).to_vec();
+        let v2 = f.raw("2.0.0.zenith", &[("app.zsig", encode_zsig(&doc).unwrap().as_bytes())]);
+        let set = verify_pinned(&v2, &pin_ed).unwrap().signature.unwrap().verified;
+        assert_eq!(set.ignored_unknown_suites(), ["ml-dsa-65"]);
+        assert_eq!(set.to_pinned_signers(), pin_ed);
+        let unchanged = update(&pin_ed, &set, false).unwrap();
+        assert_eq!(unchanged, TofuOutcome { change: TofuChange::Unchanged, pinned: pin_ed.clone() });
+
+        // v3: a known suite joins, and the pin grows without --trust-new-key.
+        let (v3, set) = release("3.0.0", &[ed(), second()]);
+        verify_pinned(&v3, &pin_ed).unwrap();
+        let grown = update(&pin_ed, &set, false).unwrap();
+        assert_eq!(grown.change, TofuChange::SuitesAdded { added: vec![pin(&second())] });
+        assert_eq!(grown.pinned, pin_both);
+
+        // v4 drops the new suite, v5 rotates its key. Ed25519 stays, but that is not enough.
+        for (ver, keys) in [("4.0.0", vec![ed()]), ("5.0.0", vec![ed(), rotated()])] {
+            let (bundle, set) = release(ver, &keys);
+            let refused = verify_pinned(&bundle, &pin_both);
+            assert!(matches!(refused, Err(PkgError::KeyMismatch { .. })), "{ver}");
+            let refused = update(&pin_both, &set, false);
+            assert!(matches!(refused, Err(PkgError::KeyMismatch { .. })), "{ver}");
+            let replaced = update(&pin_both, &set, true).unwrap();
+            assert_eq!(replaced.change, TofuChange::PinReplaced, "{ver}");
+            // The whole pin, not only the suite that changed.
+            assert_eq!(replaced.pinned, keys.iter().map(pin).collect::<Vec<_>>(), "{ver}");
+            verify_pinned(&bundle, &replaced.pinned).unwrap();
+        }
+    }
+
+    #[test]
+    fn dual_signed_bundles_need_both_signatures() {
+        let f = PackFixture::new("dual");
+        let keys = [key(Suite::Ed25519), key(Suite::TestSuite2)];
+        let reversed = [keys[1].public_key().clone(), keys[0].public_key().clone()];
+        let (bundle, summary) = f.pack("app.zenith", &keys, &reversed).unwrap();
+        let opts = VerifyOptions { explicit_pubkeys: reversed.to_vec(), ..Default::default() };
+        let verified = verify_bundle(&bundle, &opts).unwrap();
+        assert_eq!(verified.signature.as_ref().unwrap().to_pinned_signers(), summary.signers);
+
+        // The signature file of that very bundle, with one signature stripped or corrupted.
+        let out = f.dir.join("out");
+        fs::create_dir(&out).unwrap();
+        extract_verified_to_dir(&bundle, &verified, &out).unwrap();
+        let doc = parse_zsig_bytes(&fs::read(out.join("app.zsig")).unwrap()).unwrap();
+        let suites: Vec<_> = doc.signatures.iter().map(|e| e.suite.as_str()).collect();
+        assert_eq!(suites, ["ed25519", "test-suite-2"]);
+        let rebuilt = |doc: &ZsigDocument| {
+            f.raw("rebuilt.zenith", &[("app.zsig", encode_zsig(doc).unwrap().as_bytes())])
+        };
+        verify_bundle(&rebuilt(&doc), &VerifyOptions::default()).unwrap();
+        for i in 0..2 {
+            let mut stripped = doc.clone();
+            stripped.signatures.remove(i);
+            let left = &suites[1 - i];
+            assert_err(
+                verify_bundle(&rebuilt(&stripped), &unsigned_ok()),
+                &format!("`{left}` signature verification failed"),
+            );
+
+            let mut corrupted = doc.clone();
+            corrupted.signatures[i].sig[5] ^= 1;
+            assert_err(
+                verify_bundle(&rebuilt(&corrupted), &unsigned_ok()),
+                &format!("`{}` signature verification failed", suites[i]),
+            );
+        }
     }
 
     #[test]

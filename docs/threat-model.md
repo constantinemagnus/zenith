@@ -36,26 +36,60 @@ work can slow the whole desktop.
 
 ## Signatures: trust on first use
 
-Bundles are signed with Ed25519 in Zenith's own `.zsig` format. The signature is `app.zsig` inside the
-bundle or a `<bundle>.zsig` file next to it; if both exist, both must be valid and agree. It covers the
-app's ID and version, a hash of the bundle's contents and the list of signers, and it contains each
-signer's public key.
+Bundles are signed in Zenith's own `.zsig` format. The signature file is `app.zsig` inside the bundle or
+`<bundle>.zsig` next to it; if both exist, both must be valid and agree. It can hold signatures from
+several algorithms, called suites, but at most one per suite, including suites that this version of
+Zenith does not know. Ed25519 is the only suite so far.
 
-`zenith install` checks that a bundle matches its signature and refuses unsigned ones unless you pass
-`--unsigned`. That flag only admits bundles that have no signature. An invalid one is always refused,
-and so is one that uses only algorithms this version of Zenith does not know.
+### What is checked
 
-`zenith update` refuses a different or missing signer unless you pass `--trust-new-key`. An app first
-installed unsigned has no pinned key: `--unsigned` updates keep working, and its first signed update
-pins whichever key signed it (after a prompt, unless you pass `--yes`). `rollback` keeps the current
-pin.
+Each signature covers the app ID, the version, a BLAKE3 hash of the bundle's contents, and the sorted list
+of all signers. A signer is a suite plus a key ID, the BLAKE3 fingerprint of the public key. Adding or
+removing a signer therefore invalidates the other signatures.
 
-- **The first install is not authenticated.** The bundle carries its own public key, so a valid
+- Every signature of a known suite must be valid. One bad signature rejects the bundle.
+- Signatures of unknown suites are ignored, but only if at least one known suite verifies. They are never
+  pinned.
+- `zenith install` and `zenith update` refuse unsigned bundles unless you pass `--unsigned`. That flag only
+  admits bundles without any signature file. A signature file that is invalid, has an unsupported format,
+  disagrees with its counterpart, or contains only unknown suites is refused anyway.
+- `--pubkey` can be repeated. Every key given must belong to a known suite and match a verified signature,
+  so an unsigned bundle is refused even with `--unsigned`.
+
+### What is pinned
+
+Installing an app pins its verified signers, at most one per suite, as `trusted_signers` in the app's
+`state.toml`. Every pinned signer must then be among the verified signers of each update. The pin can gain
+suites without `--trust-new-key`, but never lose or change one:
+
+| Update | Needs `--trust-new-key` | Pin afterwards |
+|---|---|---|
+| Same signers | no | unchanged |
+| All pinned signers, plus a new suite | no | gains the new suite |
+| Signed, and nothing is pinned | no | the bundle's verified signers |
+| A pinned key is replaced, or a pinned suite is missing | yes | replaced by the bundle's verified signers |
+| Unsigned, and a signer is pinned | yes, and `--unsigned` | cleared |
+
+Every change to the pin asks for confirmation. `--yes` skips the question, but does not replace
+`--trust-new-key`.
+
+`zenith rollback` restores the previous version's files and its record of who signed it, but keeps the
+current pin. Later updates must still match that pin.
+
+### What signatures do not do
+
+- **The first install is not authenticated.** The bundle carries its own public keys, so a valid
   signature proves only that the holder of *some* key made it. Pass `--pubkey` with a key obtained
-  from somewhere else, or compare the key ID that Zenith prints. `--pubkey` can be repeated: every key
-  given must have signed the bundle, and an unsigned bundle is refused even with `--unsigned`.
-- There is no revocation and no protection against rollback: an older bundle signed with the same
-  key installs as an update.
+  from somewhere else, or compare the key ID that Zenith prints.
+- **No protection against older versions.** Zenith does not compare versions, and bundles carry no release
+  counter or timestamp that it checks. An older bundle signed by all currently pinned signers installs as
+  an update.
+- **No key revocation.** There is no revocation list and no online check. If a publisher's key is lost or
+  stolen, each user has to accept a new one with `--trust-new-key`. Until then, whoever has a stolen key
+  can sign updates that match a pin on that key alone.
+- **Uninstalling clears the pin.** `zenith uninstall` deletes the app's `state.toml`, including
+  `trusted_signers`. Installing the same app ID later is trust on first use again, unless you pass
+  `--pubkey`.
 - A signature says who built the app, not that it is safe.
 
 ## Cached native code

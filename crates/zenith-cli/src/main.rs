@@ -2213,6 +2213,94 @@ mod tests {
         assert!(dropped.contains("new: UNSIGNED"), "{dropped}");
     }
 
+    /// This build knows only Ed25519, so `future-suite` stands for one that a newer Zenith pinned.
+    #[test]
+    fn check_tofu_pin_holds_updates_against_every_pinned_suite() {
+        let dir = std::env::temp_dir().join(format!("zenith-cli-pin-{}", next_tmp_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let (manifest_path, wasm_path) = (dir.join("manifest.toml"), dir.join("app.wasm"));
+        fs::write(&manifest_path, "schema = 1\n[app]\nid = \"com.example.pin\"\nname = \"Pin\"\nversion = \"2.0.0\"\n")
+            .unwrap();
+        fs::write(&wasm_path, b"wasm").unwrap();
+        let bundle = |name: &str, sign_keys: &[SigningKey]| {
+            let output_path = dir.join(name);
+            pack_bundle(&PackInput {
+                manifest_path: &manifest_path,
+                wasm_path: &wasm_path,
+                assets_dir: None,
+                output_path: &output_path,
+                sign_keys,
+                expected_pubkeys: &[],
+            })
+            .unwrap();
+            verify_bundle(&output_path, &VerifyOptions { allow_unsigned: true, ..Default::default() }).unwrap()
+        };
+        let key = SigningKey::generate(Suite::Ed25519).unwrap();
+        let ed = PinnedSigner { suite: "ed25519".into(), key_id: key.public_key().key_id_hex() };
+        let future = PinnedSigner { suite: "future-suite".into(), key_id: "f".repeat(64) };
+        let signed = bundle("signed.zenith", &[key]);
+        let unsigned = bundle("unsigned.zenith", &[]);
+        let state = |trusted_signers: &[PinnedSigner]| AppState {
+            app_id: "com.example.pin".into(),
+            trusted_signers: trusted_signers.to_vec(),
+            ..Default::default()
+        };
+
+        for (pinned, change) in [
+            (&[ed.clone()][..], TofuChange::Unchanged),
+            (&[], TofuChange::UnsignedToSigned),
+        ] {
+            let tofu = check_tofu_pin(&state(pinned), &signed, false).unwrap();
+            assert_eq!(tofu, TofuOutcome { change, pinned: vec![ed.clone()] });
+        }
+
+        let both = state(&[ed.clone(), future.clone()]);
+        for (update, missing, new_pin) in [
+            // The Ed25519 key still matches, but the other pinned suite is gone.
+            (&signed, &future, vec![ed.clone()]),
+            (&unsigned, &ed, vec![]),
+        ] {
+            let err = check_tofu_pin(&both, update, false).unwrap_err().to_string();
+            assert!(err.contains("--trust-new-key") && err.contains(&signer_label(missing)), "{err}");
+            let tofu = check_tofu_pin(&both, update, true).unwrap();
+            assert_eq!(tofu, TofuOutcome { change: TofuChange::PinReplaced, pinned: new_pin });
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_keeps_every_pinned_suite() {
+        let both = vec![pin("a"), PinnedSigner { suite: "future-suite".into(), key_id: "f".repeat(64) }];
+        let path = std::env::temp_dir().join(format!("zenith-cli-rbpin-{}.toml", next_tmp_suffix()));
+        for prev_signers in [vec![pin("a")], vec![]] {
+            let prev = VersionRecord {
+                version: "1.0.0".into(),
+                unsigned: prev_signers.is_empty(),
+                signers: prev_signers,
+                ..Default::default()
+            };
+            let old_state = AppState {
+                app_id: "com.example.rbpin".into(),
+                trusted_signers: both.clone(),
+                current: VersionRecord {
+                    version: "2.0.0".into(),
+                    signers: both.clone(),
+                    ..Default::default()
+                },
+                previous: Some(prev.clone()),
+                ..Default::default()
+            };
+            let rolled =
+                build_rollback_state(&old_state, &prev, "/tmp/old.cwasm".into(), &InstalledGlue::default());
+            assert_eq!(rolled.trusted_signers, both);
+            assert_eq!((&rolled.current.signers, rolled.current.unsigned), (&prev.signers, prev.unsigned));
+            assert_eq!(rolled.previous.as_ref(), Some(&old_state.current));
+            rolled.save_to_path(&path).unwrap();
+            assert_eq!(AppState::load_from_path(&path).unwrap(), rolled);
+        }
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn discover_binary_flag_canonicalizes_and_errors_on_missing() {
         let dir = std::env::temp_dir().join(format!("zenith-cli-disc-{}", next_tmp_suffix()));
